@@ -19,8 +19,10 @@ WebSockets pass through when your app accepts the upgrade. Only the handshake is
 ## Principles
 
 - One binary. No database, no third party, no dashboard, no admin API.
-- No attack surface we can avoid: no TLS, no rule language, no body parsing, no outbound calls except to your app, no `unsafe` in our code, a short dependency allowlist.
+- No attack surface we can avoid: no TLS, no rule language, no reading bodies sent to your app, no outbound calls except to your app, no `unsafe` in our code, a short dependency allowlist.
 - Real users first: by default a decoy only replaces your app's 404.
+
+The full set of planned strategies, and the ones deliberately left out, is in [`strategies.md`](openspec/changes/bootstrap-leshy/strategies.md). The menu of things to serve attacking agents is the [playbook](openspec/changes/bootstrap-leshy/playbook.md).
 
 This cannot make any software safe forever. It keeps the list of things that can go wrong short; rebuild when hyper or tokio publish an advisory.
 
@@ -45,6 +47,8 @@ This cannot make any software safe forever. It keeps the list of things that can
 | `LESHY_FLAG_CAPACITY` | `10000` | flagged clients remembered |
 | `LESHY_METRICS_LISTEN` | off | address for `/metrics` and `/healthz` |
 
+Generate a key with `openssl rand -hex 32` and keep it in your secret manager. Further settings for the planned strategies are in the [configuration spec](openspec/changes/bootstrap-leshy/specs/configuration/spec.md).
+
 Start with `LESHY_MODE=report`, read the logs, then switch on `decoy` or `block`.
 
 ## Alerting
@@ -66,6 +70,7 @@ Rules for people and agents are in [`AGENTS.md`](AGENTS.md).
 - [Cloudflare AI Labyrinth](https://blog.cloudflare.com/ai-labyrinth/): hidden links into a maze of generated pages
 - [Nepenthes](https://zadzmo.org/code/nepenthes/) and [Iocaine](https://docs.rs/crate/iocaine/latest): tarpits for crawlers that ignore the rules
 - [Canarytokens](https://canarytokens.org) by Thinkst: a secret that tells you when it is used
+- [Mantis](https://arxiv.org/abs/2410.20911), [Palisade's LLM agent honeypot](https://arxiv.org/abs/2410.13919) and [source-planned honeypots](https://arxiv.org/abs/2611.07611): research on turning agents' credulity against them
 
 ## License
 

@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Real routes are not shadowed by default
-The system SHALL serve a decoy for a trap path only when the upstream answers 404, unless `LESHY_DECOY_WHEN=always`.
+The system SHALL serve a decoy for a trap path only when the upstream answers 404, unless `LESHY_DECOY_WHEN=always` or the path is under the reserved `LESHY_PREFIX`.
 
 #### Scenario: Upstream owns the path
 - **WHEN** the upstream answers 200 for `/openapi.json`
@@ -32,7 +32,7 @@ The system SHALL ignore any trap listed in `LESHY_DISABLED_TRAPS`.
 - **WHEN** `LESHY_DISABLED_TRAPS=maze`
 - **THEN** `/_internal/x` is forwarded like any other path
 
-### Requirement: Breadcrumbs are opt in
+### Requirement: Breadcrumb headers are opt in
 The system SHALL add a `Link` header pointing into the maze to upstream responses only when `LESHY_BREADCRUMBS=true` and the mode is not `report`.
 
 #### Scenario: Default
@@ -49,3 +49,24 @@ The system SHALL derive decoy host names, ordering and filler values from the ke
 #### Scenario: Shared key
 - **WHEN** two instances share a key
 - **THEN** they derive the same host names and layout
+
+### Requirement: Leshy does not announce itself
+The system SHALL NOT put its name, a version or a leshy specific header in any response.
+
+#### Scenario: Any response
+- **WHEN** a decoy, maze page or block response is served
+- **THEN** nothing in it names leshy
+
+### Requirement: Decoys tell one coherent story
+The system SHALL use the same derived organisation, hosts, database, commit hashes and environment names across all decoys of a deployment, and SHALL lead from one decoy to the next.
+
+#### Scenario: Following a lead
+- **WHEN** a decoy names another internal path
+- **THEN** that path is a trap that agrees with the first
+
+### Requirement: Decoys match the application around them
+The system SHALL send decoys with the security headers seen on upstream responses, and SHALL delay them by a small jitter within the response times of a real application.
+
+#### Scenario: Header comparison
+- **WHEN** a client compares a decoy with a real response
+- **THEN** the server and security headers agree

@@ -18,8 +18,9 @@
 - [ ] 3.3 Decoy bodies with key-derived names and layout, and the maze
 - [ ] 3.4 Flag table and block mode, including the cross-site and private peer rules
 - [ ] 3.5 Breadcrumb header
+- [ ] 3.6 `leshy lures`
 
-## 4. Operate
+## 4. Operate (before the strategies below)
 
 - [ ] 4.1 JSON events, with escaping tests
 - [ ] 4.2 Metrics and health listener
@@ -27,3 +28,46 @@
 - [ ] 4.4 Static musl build, scratch image, cargo-deny in CI
 - [ ] 4.5 Measure added latency, memory and binary size; publish the numbers
 - [ ] 4.6 Run the binary against a real upstream (verify skill)
+
+## 5. Detection
+
+- [ ] 5.1 Probe signatures and actor classes
+- [ ] 5.2 Attack waves and maze depth flagging
+- [ ] 5.3 Allow and block lists
+- [ ] 5.4 Fingerprint breadth
+
+## 6. Catalog
+
+- [ ] 6.1 Secret, configuration and version control decoys
+- [ ] 6.2 API, discovery, backup, source map and locked file decoys
+- [ ] 6.3 Foreign stack probes, internal APIs and fake errors
+- [ ] 6.4 Decoys for flagged clients, matching headers and jitter
+
+## 7. Maze
+
+- [ ] 7.1 Generated text and paged datasets
+- [ ] 7.2 Tarpit and redirects
+- [ ] 7.3 robots.txt and hidden links
+
+## 8. Interactive traps
+
+- [ ] 8.1 Bounded field extraction, with fuzzing
+- [ ] 8.2 Fake authentication and multi step gate
+- [ ] 8.3 Fake GraphQL and MCP
+- [ ] 8.4 Fake cloud access
+
+## 9. Response actions
+
+- [ ] 9.1 Decoy hosts
+- [ ] 9.2 Form proof, sequences and write shadowing
+- [ ] 9.3 Disruption and intent probe
+- [ ] 9.4 Run the binary against a real upstream with each strategy on and off (verify skill)
+
+## 10. Hooks and play
+
+- [ ] 10.1 Public address, reserved prefix and the decoy wiring test
+- [ ] 10.2 Fake admin API, registry, git, AWS and cluster hook endpoints
+- [ ] 10.3 Prompt capture and the bait text test
+- [ ] 10.4 Slowdown: retry hints, job polling, long listings, fake success
+- [ ] 10.5 Shadow upstream
+- [ ] 10.6 Point a real agent at a test deployment and record what it falls for (verify skill)

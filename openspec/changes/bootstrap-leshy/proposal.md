@@ -7,6 +7,7 @@ Autonomous agents now probe applications for secrets and weak routes. Blocking t
 - A Rust reverse proxy, `leshy`, configured only by `LESHY_*` environment variables.
 - Built-in traps: fake `.env`, git config, API description, database dump and an endless maze.
 - Fake secrets watermarked with an HMAC, recognised when replayed, with no storage and no readable data inside.
+- Every strategy from the reference tools that fits one binary with no storage or third party, listed in `strategies.md`.
 - Response modes `report`, `decoy` and `block`.
 - JSON logs that cloud log services can alert on, and optional Prometheus metrics.
 
@@ -18,6 +19,15 @@ Autonomous agents now probe applications for secrets and weak routes. Blocking t
 - `configuration`: environment variables and startup validation.
 - `decoys`: the trap catalog and what each returns.
 - `fake-secrets`: minting and replay detection.
+- `decoy-catalog`: the decoy families.
+- `maze`: generated pages, tarpit and hidden links.
+- `interactive-traps`: fake authentication, GraphQL, MCP and cloud APIs.
+- `attack-detection`: probes, attack waves and actor classes.
+- `response-actions`: allow and block lists, shadowed writes, decoy hosts, disruption.
+- `lure-hooks`: wiring from each lure to an endpoint that receives its use.
+- `prompt-capture`: asking agents for their instructions, opt in.
+- `slowdown`: making agents wait and spend.
+- `shadow-upstream`: sending flagged clients to a copy.
 - `detection-response`: client identity, flagging and modes.
 - `observability`: logs, metrics and health.
 
@@ -27,7 +37,7 @@ None.
 
 ## Out of scope
 
-TLS termination, HTTP/2 and gRPC, upgrades other than WebSocket, body inspection, HTML rewriting, rule languages, LLM calls, shared state between instances, admin API, dashboard, webhooks.
+TLS termination, HTTP/2 and gRPC, upgrades other than WebSocket, inspecting bodies sent to the application, rule languages, LLM calls, shared state between instances, admin API, dashboard, webhooks.
 
 ## Impact
 

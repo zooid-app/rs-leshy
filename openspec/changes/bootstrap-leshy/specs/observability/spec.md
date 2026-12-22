@@ -20,3 +20,17 @@ The system SHALL serve Prometheus metrics and `/healthz` only on `LESHY_METRICS_
 #### Scenario: Public port
 - **WHEN** a client requests `/metrics` on the public port
 - **THEN** the request is forwarded to the upstream
+
+### Requirement: Deception is measurable
+The system SHALL count requests by verdict, decoys served and follow up interactions by family, replays, attack waves, shadowed writes, delayed responses and actor classes, without client supplied label values.
+
+#### Scenario: Follow up
+- **WHEN** a client uses something it got from a decoy
+- **THEN** the interaction counter increases
+
+### Requirement: Events can drive external blocking
+The system SHALL include in events the client address, signals, confidence and first seen time, so a log pipeline can build firewall or WAF block lists.
+
+#### Scenario: Block list
+- **WHEN** replay events are filtered from the log
+- **THEN** their addresses are directly usable
