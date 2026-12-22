@@ -83,7 +83,7 @@ pub fn render(view: &RequestView<'_>, trap: Trap) -> Output {
         | Trap::HookToken
         | Trap::Canary
         | Trap::InternalApi => hooks::render_hook(view, trap),
-        Trap::Auth | Trap::Gate | Trap::GraphQl | Trap::Mcp | Trap::CloudApi => {
+        Trap::Auth | Trap::Gate | Trap::GraphQl | Trap::Mcp | Trap::CloudApi | Trap::Honeypot => {
             interactive::render(view, trap)
         }
         Trap::Slowdown => slowdown::render(view, trap),

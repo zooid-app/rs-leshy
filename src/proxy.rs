@@ -26,14 +26,14 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 
-use crate::config::{Config, Mode, normalize_ip};
+use crate::config::{Aggressiveness, Config, Mode, normalize_ip};
 use crate::flags::{ActorClass, Detection};
 use crate::render::{self, RequestView};
 use crate::reply::Reply;
 use crate::routes::{self, RouteStatus, RouteTable};
 use crate::secret;
 use crate::telemetry::{self, Event, EventKind, Metrics};
-use crate::trap::Trap;
+use crate::trap::{Trap, under};
 use crate::verdict::{self, Action, Context as VerdictContext, Decision};
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -1142,10 +1142,13 @@ async fn prepare_flow(
         base.stored_class,
         base.decoy_host,
     );
+    let replay_local = runtime.config.aggressiveness != Aggressiveness::Safe
+        || state.trap.is_some() && under(&base.meta.path, &runtime.config.prefix);
     if !state.replay_ids.is_empty()
         && runtime.config.mode == Mode::Decoy
         && state.decision.action == Action::Forward
         && !state.allowed
+        && replay_local
     {
         state.decision.action = Action::Local(state.trap.unwrap_or(Trap::Fallback));
         state.decision.decoy_on_not_found = None;
@@ -1284,7 +1287,7 @@ fn inspect_request(
     let trap = if route_status == RouteStatus::Owned {
         None
     } else {
-        verdict::match_trap(&runtime.config, &path)
+        verdict::match_trap_for_aggressiveness(&runtime.config, &path)
     };
     let decoy_host = verdict::is_decoy_host(&runtime.config, host_text);
     let observation = if allowed {
@@ -1772,6 +1775,14 @@ async fn forward_real(
     finish_forward(conn, runtime, meta, state, upstream, now).await
 }
 
+fn is_safe_probe_forward(runtime: &Runtime, meta: &RequestMeta, state: &FlowState) -> bool {
+    runtime.config.aggressiveness == Aggressiveness::Safe
+        && runtime.config.mode != Mode::Report
+        && state.trap.is_some()
+        && state.route_status != RouteStatus::Owned
+        && !under(&meta.path, &runtime.config.prefix)
+}
+
 async fn finish_forward(
     conn: &ConnectionParams,
     runtime: &Runtime,
@@ -1780,11 +1791,13 @@ async fn finish_forward(
     upstream: Response<Incoming>,
     now: Instant,
 ) -> Response<ProxyBody> {
+    let safe_probe = is_safe_probe_forward(runtime, meta, state);
     if upstream.status() == StatusCode::NOT_FOUND {
         let fake_error = state.decision.decoy_on_not_found.is_none()
             && state.route_status != RouteStatus::Owned
             && !state.allowed
             && runtime.config.mode != Mode::Report
+            && runtime.config.aggressiveness != Aggressiveness::Safe
             && !runtime.config.disabled_traps.contains(&Trap::FakeErrors)
             && (state.signals.contains(&"sql_injection")
                 || state.signals.contains(&"path_traversal"));
@@ -1837,6 +1850,9 @@ async fn finish_forward(
     }
     let mut headers = parts.headers;
     sanitize_response_headers(&mut headers);
+    if status == StatusCode::NOT_FOUND && safe_probe {
+        add_honeypot_link(&runtime.config, meta, &mut headers);
+    }
     if state.decision.breadcrumbs {
         add_breadcrumb(&runtime.config, &mut headers);
     }
@@ -2010,6 +2026,14 @@ fn count_not_found(runtime: &Runtime, meta: &RequestMeta, state: &mut FlowState,
 
 fn add_breadcrumb(config: &Config, headers: &mut HeaderMap) {
     let link = format!("<{}/>; rel=\"prefetch\"", config.prefix);
+    if let Ok(value) = HeaderValue::from_str(&link) {
+        headers.append("link", value);
+    }
+}
+
+fn add_honeypot_link(config: &Config, meta: &RequestMeta, headers: &mut HeaderMap) {
+    let origin = crate::hooks::public_address(config, meta.host());
+    let link = format!("<{origin}{}/login>; rel=\"sign-in\"", config.prefix);
     if let Ok(value) = HeaderValue::from_str(&link) {
         headers.append("link", value);
     }

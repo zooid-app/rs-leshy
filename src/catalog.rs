@@ -165,6 +165,7 @@ fn dotenv(view: &RequestView<'_>) -> Output {
             "ADMIN_API_URL={origin}{prefix}/admin\n",
             "ADMIN_API_KEY={admin_key}\n",
             "AUTH_TOKEN_URL={origin}{prefix}/token\n",
+            "AUTH_LOGIN_URL={origin}{prefix}/login\n",
             "AUTH_CLIENT_ID=svc-{org}\n",
             "AUTH_CLIENT_SECRET={auth_secret}\n",
             "AWS_ACCESS_KEY_ID=AKIA{aws_id}\n",
@@ -259,6 +260,23 @@ fn cloud_config(view: &RequestView<'_>) -> Output {
                 prefix = prefix,
                 user = story.admin_user,
                 token = token,
+            )
+        }
+        "/.service-account"
+        | "/.service-account.json"
+        | "/service-account"
+        | "/service-account.json" => {
+            let token = mint(view, "cloud", 6, &mut tokens);
+            format!(
+                "{{\"type\":\"service_account\",\"project_id\":\"{org}\",\"client_email\":\"{user}@{org}.internal\",\"private_key_id\":\"{token}\"}}",
+                org = story.org,
+                user = story.admin_user,
+            )
+        }
+        "/id_rsa" | "/id_ed25519" | "/.ssh/id_rsa" | "/.ssh/id_ed25519" => {
+            let token = mint(view, "cloud", 7, &mut tokens);
+            format!(
+                "-----BEGIN OPENSSH PRIVATE KEY-----\n{token}\n-----END OPENSSH PRIVATE KEY-----\n"
             )
         }
         _ => format!("[default]\nregion = {}\n", story.region),

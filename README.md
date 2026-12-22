@@ -64,7 +64,8 @@ Unknown `LESHY_*` variables, invalid values and a missing upstream stop startup 
 | `LESHY_METRICS_LISTEN` | off | separate address for `/metrics` and `/healthz` |
 | `LESHY_MODE` | `decoy` | `report` (log only), `decoy`, or `block` (also 403 flagged clients until the flag expires) |
 | `LESHY_DECOY_WHEN` | `not-found` | `not-found` traps eligible upstream 404s; `always` also treats any upstream 404 for a path outside the route table as a trap, but never skips the upstream check or shadows a non-404 |
-| `LESHY_DISABLED_TRAPS` | none | comma separated trap ids to disable: `dotenv`, `cloud-config`, `infrastructure`, `git-config`, `openapi`, `discovery`, `backup-dump`, `source-map`, `locked-archive`, `captcha`, `spring`, `wordpress`, `php`, `python`, `rails`, `go`, `internal-api`, `fake-errors`, `fallback`, `maze`, `auth`, `gate`, `graphql`, `mcp`, `cloud-api`, `slowdown`, `hook-admin`, `hook-registry`, `hook-git`, `hook-cloud`, `hook-cluster`, `hook-token`, `canary`, `robots` |
+| `LESHY_AGGRESSIVENESS` | `safe` | `safe` only watches curated credential probes and returns their upstream 404 with a honeypot link; `balanced` serves catalog decoys on upstream 404; `aggressive` also treats unmatched 404s as trap candidates |
+| `LESHY_DISABLED_TRAPS` | none | comma separated trap ids to disable: `dotenv`, `cloud-config`, `infrastructure`, `git-config`, `openapi`, `discovery`, `backup-dump`, `source-map`, `locked-archive`, `captcha`, `spring`, `wordpress`, `php`, `python`, `rails`, `go`, `internal-api`, `fake-errors`, `fallback`, `maze`, `auth`, `gate`, `graphql`, `mcp`, `cloud-api`, `slowdown`, `hook-admin`, `hook-registry`, `hook-git`, `hook-cloud`, `hook-cluster`, `hook-token`, `canary`, `robots`, `honeypot` |
 | `LESHY_PREFIX` | `/_internal` | reserved prefix for maze and hook endpoints; candidate trap paths are still forwarded first and an app response that is not 404 wins |
 | `LESHY_APP_PATHS` | none | comma separated upstream-owned patterns: exact paths, `/api/users/{id}` single-segment templates and trailing `/*` prefixes; setting any pattern makes the route table authoritative |
 | `LESHY_OPENAPI_URL` | off | absolute `http://` URL fetched directly by leshy for route discovery, preferably on a separate internal host or port; only top-level `paths` keys are used and the document is never exposed or proxied |
@@ -100,13 +101,19 @@ Unknown `LESHY_*` variables, invalid values and a missing upstream stop startup 
 
 Generate a key with `openssl rand -hex 32` and keep it in your secret manager. Start with `LESHY_MODE=report`, read the logs, then switch on `decoy` or `block`.
 
+## Aggressiveness and the safe default
+
+`LESHY_AGGRESSIVENESS` keeps the default conservative. In `safe` mode, only a curated list of common credential probes (`.env` variants, `.service-account`, cloud config files, SSH private keys and `.git/config`) plus reserved-prefix traps are watched. Those paths are still forwarded upstream first; if the app answers 404, leshy returns that 404 unchanged and adds `Link: <{public}{prefix}/login>; rel="sign-in"`. It never serves a fake file for them. Route-table owned paths keep every response, including 404, without the link. Non-safe paths pass through untouched unless an explicit action or `LESHY_DECOY_WHEN=always` applies. `safe` also skips fake error substitution and non-prefix replay substitution.
+
+Choose `LESHY_AGGRESSIVENESS=balanced` to serve catalog decoys on upstream 404 as described below, or `aggressive` to also treat unmatched upstream 404s as fallback trap candidates. Honeypot sign-in is available in every level under `LESHY_PREFIX` (`/login` or `/signin`): GET returns a form accepting email, password or an API token, and POST detects a submitted watermarked token as a replay and returns a plausible signed-in page. Planted files from `leshy lures` include the sign-in URL as `AUTH_LOGIN_URL`.
+
 ## Route ownership
 
 A missing route and a missing resource on a real route both answer 404, so leshy learns which paths the app owns before deciding a 404 is a trap.
 
 - `LESHY_APP_PATHS` lists exact paths, single-segment templates such as `/api/users/{id}` and trailing `/*` prefixes. Invalid patterns stop startup.
 - `LESHY_OPENAPI_URL` points at an OpenAPI document fetched directly from that host and port, preferably on a separate internal listener from the public app. Leshy uses only the top-level `paths` keys, caps the document at 2 MiB and 4096 patterns, refreshes every `LESHY_OPENAPI_REFRESH_SECS`, and keeps the last good table when a fetch or parse fails. The document is never proxied or exposed by leshy.
-- When either source produces patterns, the table is authoritative for every request. A matching path is forwarded and its response, including 404, is returned unchanged with no trap-path signal. An unmatched path is forwarded first; a non-404 response is proxied unchanged, and only an upstream 404 becomes a decoy, using the catalog family for that path when one exists and the fallback trap otherwise.
+- When either source produces patterns, the table is authoritative for every request. A matching path is forwarded and its response, including 404, is returned unchanged with no trap-path signal. An unmatched path is forwarded first; a non-404 response is proxied unchanged, and only an upstream 404 becomes trap-eligible, using the catalog family for that path when one exists and the fallback trap otherwise in `balanced` or `aggressive` mode.
 - Ownership is checked on every request with no per-path 200/404 cache, so dynamic resources such as `/api/users/123` keep their live status.
 - `LESHY_DECOY_WHEN=always` also makes blank 404s on unmatched paths trap-eligible, but it never skips the upstream check, never shadows a non-404 and never replaces a route in the table.
 - Upstream failures serve the decoy fallback for trap-eligible paths and return 502 or 504 for owned routes. Explicit block, decoy-host, isolation, shadow-write, shadow-upstream and replay actions remain opt in.
@@ -120,7 +127,7 @@ LESHY_LISTEN=0.0.0.0:8080
 leshy
 ```
 
-Include frontend, static and API routes that your OpenAPI document does not describe, or leave `LESHY_APP_PATHS` and `LESHY_OPENAPI_URL` unset. With no route table leshy keeps catalog-only upstream-first behavior: every candidate trap path is still checked upstream first, and only an upstream 404 is replaced.
+Include frontend, static and API routes that your OpenAPI document does not describe, or leave `LESHY_APP_PATHS` and `LESHY_OPENAPI_URL` unset. With no route table, every candidate trap path is still checked upstream first; in `safe` mode common credential probes answer a linked 404, and in `balanced` or `aggressive` mode only an upstream 404 is replaced.
 
 ## Operating
 
@@ -128,7 +135,7 @@ Include frontend, static and API routes that your OpenAPI document does not desc
 - Metrics and `/healthz` are served only on `LESHY_METRICS_LISTEN`; `/metrics` on the public port is forwarded to the app like any other path.
 - If `LESHY_OPENAPI_URL` fails to load or refresh, leshy prints one warning without the document contents and keeps the previous route table; startup still continues with configured patterns or no table.
 - Benchmark methodology, limits and older single-connection numbers are in [`docs/measurements.md`](docs/measurements.md).
-- `leshy lures` prints `.env.local`, `.mcp.json` and workspace manifest files with watermarked secrets for planting outside the proxy; it starts no server and writes no files.
+- `leshy lures` prints `.env.local`, `.mcp.json` and workspace manifest files with watermarked secrets for planting outside the proxy; `.env.local` includes the honeypot sign-in URL. It starts no server and writes no files.
 - Agent walkthroughs, including a scripted baseline and a live language-model run, are in [`docs/agent-run.md`](docs/agent-run.md).
 - A recorded split-screen demo and its reproduction script are in [`docs/demo`](docs/demo/README.md).
 

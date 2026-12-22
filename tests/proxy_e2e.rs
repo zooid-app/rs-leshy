@@ -281,6 +281,23 @@ impl Leshy {
         metrics: Option<SocketAddr>,
         env: &[(&str, &str)],
     ) -> Self {
+        Self::start_mode(upstream, metrics, env, true).await
+    }
+
+    async fn start_default(
+        upstream: SocketAddr,
+        metrics: Option<SocketAddr>,
+        env: &[(&str, &str)],
+    ) -> Self {
+        Self::start_mode(upstream, metrics, env, false).await
+    }
+
+    async fn start_mode(
+        upstream: SocketAddr,
+        metrics: Option<SocketAddr>,
+        env: &[(&str, &str)],
+        default_balanced: bool,
+    ) -> Self {
         let addr = local_addr(free_port());
         let mut command = Command::new(env!("CARGO_BIN_EXE_leshy"));
         command
@@ -293,6 +310,9 @@ impl Leshy {
             .stderr(Stdio::piped());
         if let Some(metrics_addr) = metrics {
             command.env("LESHY_METRICS_LISTEN", metrics_addr.to_string());
+        }
+        if default_balanced && !env.iter().any(|(name, _)| *name == "LESHY_AGGRESSIVENESS") {
+            command.env("LESHY_AGGRESSIVENESS", "balanced");
         }
         for (name, value) in env {
             command.env(name, value);
@@ -1733,7 +1753,7 @@ fn json_text<'a>(body: &'a str, key: &str) -> Option<&'a str> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn minimal_config_defaults_are_safe() {
     let (upstream, _state) = start_upstream().await;
-    let leshy = Leshy::start(upstream, None, &[]).await;
+    let leshy = Leshy::start_default(upstream, None, &[]).await;
     let addr = leshy.addr;
 
     let real = request(addr, "GET", "/real", &[]).await;
@@ -1741,19 +1761,45 @@ async fn minimal_config_defaults_are_safe() {
     assert!(real.body.contains("GET /real"));
 
     let env = request(addr, "GET", "/.env", &[("x-upstream-status", "404")]).await;
-    assert_eq!(env.status, 200);
-    assert!(env.body.contains("DATABASE_URL=postgres://"));
-    assert_eq!(env.header("cache-control"), Some("no-store"));
-    assert!(env.header("link").is_none());
-    assert!(dotenv_value(&env.body, "ADMIN_API_KEY").is_some());
+    assert_eq!(env.status, 404);
+    assert!(env.body.contains("GET /.env"));
+    assert!(!env.body.contains("DATABASE_URL"));
+    assert!(env.header("link").unwrap().contains("/_internal/login"));
+
+    let service_account = request(
+        addr,
+        "GET",
+        "/.service-account",
+        &[("x-upstream-status", "404")],
+    )
+    .await;
+    assert_eq!(service_account.status, 404);
+    assert!(service_account.body.contains("GET /.service-account"));
+    assert!(
+        service_account
+            .header("link")
+            .unwrap()
+            .contains("/_internal/login")
+    );
 
     let unknown = request(addr, "GET", "/missing", &[("x-upstream-status", "404")]).await;
     assert_eq!(unknown.status, 404);
     assert!(unknown.body.contains("GET /missing"));
+    assert!(unknown.header("link").is_none());
+
+    let openapi = request(
+        addr,
+        "GET",
+        "/openapi.json",
+        &[("x-upstream-status", "404")],
+    )
+    .await;
+    assert_eq!(openapi.status, 404);
+    assert!(openapi.header("link").is_none());
 
     let robots = request(addr, "GET", "/robots.txt", &[("x-upstream-status", "404")]).await;
-    assert_eq!(robots.status, 200);
-    assert!(robots.body.contains("Disallow: /_internal"));
+    assert_eq!(robots.status, 404);
+    assert!(robots.body.contains("GET /robots.txt"));
 
     let suspect = request(addr, "GET", "/html", &[("user-agent", "sqlmap/1.8")]).await;
     assert_eq!(suspect.status, 200);
@@ -1763,14 +1809,84 @@ async fn minimal_config_defaults_are_safe() {
     assert!(suspect.elapsed < Duration::from_millis(500));
 
     let export = request(addr, "GET", "/api/export", &[("x-upstream-status", "404")]).await;
-    assert_eq!(export.status, 202);
-    assert!(json_text(&export.body, "poll_url").is_some());
+    assert_eq!(export.status, 404);
+    assert!(export.body.contains("GET /api/export"));
     assert!(export.elapsed < Duration::from_millis(500));
 
     let metrics = request(addr, "GET", "/metrics", &[]).await;
     assert_eq!(metrics.status, 200);
     assert!(metrics.body.contains("GET /metrics"));
     assert!(!metrics.body.contains("leshy_requests_total"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn report_mode_does_not_add_safe_probe_links() {
+    let (upstream, _state) = start_upstream().await;
+    let leshy = Leshy::start_default(upstream, None, &[("LESHY_MODE", "report")]).await;
+    let addr = leshy.addr;
+
+    for path in ["/.env", "/.service-account", "/.docker/config.json"] {
+        let response = request(addr, "GET", path, &[("x-upstream-status", "404")]).await;
+        assert_eq!(response.status, 404, "{path}");
+        assert!(response.body.contains(&format!("GET {path}")), "{path}");
+        assert!(response.header("link").is_none(), "{path}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn safe_probes_keep_owned_routes_and_honeypot_detects_tokens() {
+    let (upstream, state) = start_upstream().await;
+    let leshy = Leshy::start(
+        upstream,
+        None,
+        &[
+            ("LESHY_AGGRESSIVENESS", "safe"),
+            ("LESHY_APP_PATHS", "/owned/.env"),
+        ],
+    )
+    .await;
+    let addr = leshy.addr;
+
+    let before = state.count.load(Ordering::Relaxed);
+    let login = request(
+        addr,
+        "GET",
+        "/_internal/login",
+        &[("x-upstream-status", "404")],
+    )
+    .await;
+    assert_eq!(login.status, 200);
+    assert!(login.body.contains("<form"));
+    assert!(login.body.contains("name=\"token\""));
+    assert!(login.body.contains("/_internal/login"));
+
+    let token = rs_leshy::secret::mint(KEY.as_bytes(), "lure", "lures", 1).unwrap();
+    let form = format!("token={}&password=wrong", token.value);
+    let posted = request_with(
+        addr,
+        "POST",
+        "/_internal/login",
+        &[
+            ("x-upstream-status", "404"),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ],
+        &form,
+    )
+    .await;
+    assert_eq!(posted.status, 200);
+    assert!(posted.body.contains("Signed in"));
+    assert!(!posted.body.contains(&token.value));
+    assert!(state.count.load(Ordering::Relaxed) > before);
+
+    let owned = request(addr, "GET", "/owned/.env", &[("x-upstream-status", "404")]).await;
+    assert_eq!(owned.status, 404);
+    assert!(owned.body.contains("GET /owned/.env"));
+    assert!(owned.header("link").is_none());
+
+    let (_status, stdout, stderr) = leshy.stop().await;
+    let logs = format!("{stdout}{stderr}");
+    assert!(logs.contains("secret_replay"), "{logs}");
+    assert!(logs.contains(&token.id), "{logs}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1791,6 +1907,7 @@ async fn lures_cli_writes_nothing_and_replayed_lure_is_detected() {
     assert!(text.contains("=== .mcp.json ==="), "{text}");
     assert!(text.contains("=== package.json ==="), "{text}");
     assert!(text.contains("=== pyproject.toml ==="), "{text}");
+    assert!(text.contains("/_internal/login"), "{text}");
     assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
     std::fs::remove_dir(&dir).unwrap();
     let lure_key = text

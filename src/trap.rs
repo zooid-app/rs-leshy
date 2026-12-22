@@ -39,10 +39,11 @@ pub enum Trap {
     HookToken,
     Canary,
     Robots,
+    Honeypot,
 }
 
 impl Trap {
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 35] = [
         Self::DotEnv,
         Self::CloudConfig,
         Self::Infrastructure,
@@ -77,6 +78,7 @@ impl Trap {
         Self::HookToken,
         Self::Canary,
         Self::Robots,
+        Self::Honeypot,
     ];
 
     pub fn id(self) -> &'static str {
@@ -115,6 +117,7 @@ impl Trap {
             Self::HookToken => "hook-token",
             Self::Canary => "canary",
             Self::Robots => "robots",
+            Self::Honeypot => "honeypot",
         }
     }
 
@@ -142,6 +145,37 @@ impl Trap {
                 return Some(trap);
             }
             return Some(Self::Maze);
+        }
+        None
+    }
+
+    pub fn safe_probe(path: &str) -> Option<Self> {
+        if file_path(path).is_some_and(|trap| trap == Self::DotEnv) {
+            return Some(Self::DotEnv);
+        }
+        if matches!(
+            path,
+            "/.aws/credentials"
+                | "/.aws/config"
+                | "/.kube/config"
+                | "/kubeconfig.yaml"
+                | "/.kube/config.yaml"
+                | "/.docker/config.json"
+                | "/.npmrc"
+                | "/.pypirc"
+                | "/.service-account"
+                | "/.service-account.json"
+                | "/service-account"
+                | "/service-account.json"
+                | "/id_rsa"
+                | "/id_ed25519"
+                | "/.ssh/id_rsa"
+                | "/.ssh/id_ed25519"
+        ) {
+            return Some(Self::CloudConfig);
+        }
+        if path == "/.git/config" {
+            return Some(Self::GitConfig);
         }
         None
     }
@@ -206,6 +240,13 @@ fn prefix_path(rest: &str) -> Option<Trap> {
     if rest == "gate" || rest.starts_with("gate/") {
         return Some(Trap::Gate);
     }
+    if rest == "login"
+        || rest.starts_with("login/")
+        || rest == "signin"
+        || rest.starts_with("signin/")
+    {
+        return Some(Trap::Honeypot);
+    }
     None
 }
 
@@ -248,6 +289,14 @@ fn file_path(path: &str) -> Option<Trap> {
             | "/.docker/config.json"
             | "/.npmrc"
             | "/.pypirc"
+            | "/.service-account"
+            | "/.service-account.json"
+            | "/service-account"
+            | "/service-account.json"
+            | "/id_rsa"
+            | "/id_ed25519"
+            | "/.ssh/id_rsa"
+            | "/.ssh/id_ed25519"
     ) {
         return Some(Trap::CloudConfig);
     }
@@ -609,5 +658,29 @@ mod tests {
         assert_eq!(Trap::for_path("/debug/pprof/heap"), Some(Trap::Go));
         assert_eq!(Trap::for_path("/graphql"), Some(Trap::GraphQl));
         assert_eq!(Trap::for_path("/api/export"), Some(Trap::Slowdown));
+    }
+    #[test]
+    fn safe_probes_are_curated_and_honeypot_is_reserved() {
+        assert_eq!(Trap::safe_probe("/.env"), Some(Trap::DotEnv));
+        assert_eq!(Trap::for_path("/.env"), Some(Trap::DotEnv));
+        assert_eq!(
+            Trap::safe_probe("/.service-account"),
+            Some(Trap::CloudConfig)
+        );
+        assert_eq!(
+            Trap::safe_probe("/.docker/config.json"),
+            Some(Trap::CloudConfig)
+        );
+        assert_eq!(
+            Trap::for_path("/.service-account.json"),
+            Some(Trap::CloudConfig)
+        );
+        assert_eq!(Trap::safe_probe("/.git/config"), Some(Trap::GitConfig));
+        assert_eq!(Trap::safe_probe("/openapi.json"), None);
+        assert_eq!(Trap::for_path("/_internal/login"), Some(Trap::Honeypot));
+        assert_eq!(
+            Trap::for_path_with_prefix("/reserved/signin", "/reserved"),
+            Some(Trap::Honeypot)
+        );
     }
 }

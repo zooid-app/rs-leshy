@@ -26,6 +26,14 @@ pub enum DecoyWhen {
     Always,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Aggressiveness {
+    #[default]
+    Safe,
+    Balanced,
+    Aggressive,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct SecretKey(String);
 
@@ -158,6 +166,7 @@ pub struct Config {
     pub metrics_listen: Option<SocketAddr>,
     pub mode: Mode,
     pub decoy_when: DecoyWhen,
+    pub aggressiveness: Aggressiveness,
     pub request_timeout: Duration,
     pub header_timeout: Duration,
     pub idle_timeout: Duration,
@@ -223,6 +232,7 @@ impl Config {
             metrics_listen: None,
             mode: Mode::default(),
             decoy_when: DecoyWhen::default(),
+            aggressiveness: Aggressiveness::default(),
             request_timeout: Duration::from_secs(30),
             header_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(60),
@@ -388,6 +398,15 @@ impl Config {
                     "always" => Some(DecoyWhen::Always),
                     _ => None,
                 })?;
+            }
+            "LESHY_AGGRESSIVENESS" => {
+                self.aggressiveness =
+                    parse_value(name, value, "safe, balanced or aggressive", |v| match v {
+                        "safe" => Some(Aggressiveness::Safe),
+                        "balanced" => Some(Aggressiveness::Balanced),
+                        "aggressive" => Some(Aggressiveness::Aggressive),
+                        _ => None,
+                    })?;
             }
             "LESHY_DISABLED_TRAPS" => {
                 self.disabled_traps =
@@ -699,7 +718,7 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::time::Duration;
 
-    use super::{Cidr, Config, ConfigError, Mode};
+    use super::{Aggressiveness, Cidr, Config, ConfigError, Mode};
 
     fn load(extra: &[(&str, &str)]) -> Result<Config, ConfigError> {
         let base = [("LESHY_UPSTREAM", "http://app:3000")];
@@ -715,6 +734,7 @@ mod tests {
         let config = load(&[]).unwrap();
         assert_eq!(config.upstream, "app:3000");
         assert_eq!(config.mode, Mode::Decoy);
+        assert_eq!(config.aggressiveness, Aggressiveness::Safe);
         assert_eq!(config.request_timeout, Duration::from_secs(30));
         assert_eq!(config.wave_threshold, 15);
         assert_eq!(config.wave_window, Duration::from_secs(60));
@@ -889,5 +909,30 @@ mod tests {
                 "{name}={value}"
             );
         }
+    }
+    #[test]
+    fn aggressiveness_parses_all_levels_and_rejects_unknown() {
+        assert_eq!(
+            load(&[("LESHY_AGGRESSIVENESS", "balanced")])
+                .unwrap()
+                .aggressiveness,
+            Aggressiveness::Balanced
+        );
+        assert_eq!(
+            load(&[("LESHY_AGGRESSIVENESS", "aggressive")])
+                .unwrap()
+                .aggressiveness,
+            Aggressiveness::Aggressive
+        );
+        assert_eq!(
+            load(&[("LESHY_AGGRESSIVENESS", "safe")])
+                .unwrap()
+                .aggressiveness,
+            Aggressiveness::Safe
+        );
+        assert!(matches!(
+            load(&[("LESHY_AGGRESSIVENESS", "loud")]),
+            Err(ConfigError::Invalid { name, .. }) if name == "LESHY_AGGRESSIVENESS"
+        ));
     }
 }

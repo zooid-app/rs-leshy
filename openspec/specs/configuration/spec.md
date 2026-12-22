@@ -75,3 +75,14 @@ The system SHALL read `LESHY_DECOY_WHEN` as `not-found` (default) or `always`. `
 #### Scenario: Always widens 404 trapping
 - **WHEN** `LESHY_DECOY_WHEN=always` and an unmatched path returns 404
 - **THEN** the client receives a decoy
+
+### Requirement: Aggressiveness setting
+The system SHALL read `LESHY_AGGRESSIVENESS` as `safe`, `balanced` or `aggressive`, defaulting to `safe`. It SHALL reject any other value at startup and name `LESHY_AGGRESSIVENESS`.
+
+#### Scenario: Default aggressiveness
+- **WHEN** `LESHY_AGGRESSIVENESS` is not set
+- **THEN** startup uses `safe`
+
+#### Scenario: Invalid aggressiveness
+- **WHEN** `LESHY_AGGRESSIVENESS=loud` is set
+- **THEN** startup fails and names `LESHY_AGGRESSIVENESS`

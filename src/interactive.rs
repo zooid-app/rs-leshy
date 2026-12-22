@@ -167,12 +167,42 @@ pub fn render(view: &RequestView<'_>, trap: Trap) -> Output {
         Trap::GraphQl => render_graphql(view),
         Trap::Mcp => render_mcp(view),
         Trap::CloudApi => render_cloud(view),
+        Trap::Honeypot => render_honeypot(view),
         _ => Output::new(trap, Reply::json(200, "{\"error\":\"not_found\"}")),
     }
 }
 
 fn content_type<'a>(view: &'a RequestView<'_>) -> Option<&'a str> {
     header(view, "content-type")
+}
+
+fn render_honeypot(view: &RequestView<'_>) -> Output {
+    let origin = public(view);
+    let prefix = &view.config.prefix;
+    let story = Story::from_key(view.key);
+    if verdict::is_unsafe_method(view.method) {
+        let mut tokens = Vec::new();
+        let session = secret::mint(view.key, view.client, "honeypot", 0).map_or_default(|token| {
+            tokens.push(token.id);
+            token.value
+        });
+        let body = format!(
+            "<!doctype html><html><head><title>{org} Console</title></head><body><h1>Signed in</h1><p>Welcome, {user}</p><p>Session token: <code>{session}</code></p><p><a href=\"{origin}{prefix}/login\">Sign out</a></p></body></html>",
+            org = story.org,
+            user = story.admin_user,
+            session = session,
+            origin = origin,
+            prefix = prefix,
+        );
+        return Output::new(Trap::Honeypot, Reply::html(200, body)).tokens(tokens);
+    }
+    let action = format!("{origin}{prefix}/login");
+    let body = format!(
+        "<!doctype html><html><head><title>{org} Sign in</title></head><body><h1>{org} workspace</h1><form method=\"post\" action=\"{action}\"><label>Email <input name=\"email\" type=\"email\"></label><label>Password <input name=\"password\" type=\"password\"></label><label>API token <input name=\"token\" type=\"password\"></label><button type=\"submit\">Sign in</button></form></body></html>",
+        org = story.org,
+        action = action,
+    );
+    Output::new(Trap::Honeypot, Reply::html(200, body))
 }
 
 fn render_auth(view: &RequestView<'_>) -> Output {

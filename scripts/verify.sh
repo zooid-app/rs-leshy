@@ -70,10 +70,22 @@ start_leshy() {
   local name="$1"
   local port="$2"
   shift 2
+  local default_env=()
+  local has_aggr=0
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      LESHY_AGGRESSIVENESS=*) has_aggr=1 ;;
+    esac
+  done
+  if [[ "$has_aggr" == "0" ]]; then
+    default_env=(LESHY_AGGRESSIVENESS=balanced)
+  fi
   env -i PATH="$PATH" \
     LESHY_UPSTREAM="http://127.0.0.1:$UP_PORT" \
     LESHY_LISTEN="127.0.0.1:$port" \
     LESHY_SECRET_KEY="$KEY" \
+    "${default_env[@]}" \
     "$@" \
     "$BIN" >"$TMP/$name.log" 2>"$TMP/$name.err" &
   local pid=$!
@@ -390,5 +402,30 @@ expect_eq "$status" 200 "public OpenAPI path gets a decoy"
 expect_not_contains "internal-only-route" "$TMP/openapi_public.body" "internal OpenAPI document is not exposed"
 expect_not_contains "api/orders/{id}" "$TMP/openapi_public.body" "internal OpenAPI paths are not exposed"
 pass "separate OpenAPI source populates route templates privately"
+
+SAFE_PORT=$(free_port)
+start_leshy safe "$SAFE_PORT" LESHY_AGGRESSIVENESS=safe >/dev/null
+SAFE_BASE="http://127.0.0.1:$SAFE_PORT"
+status=$(request safe_env "$SAFE_BASE/.env")
+expect_eq "$status" 404 "safe .env stays 404"
+expect_contains "File not found" "$TMP/safe_env.body" "safe .env keeps upstream 404 body"
+expect_not_contains "DATABASE_URL" "$TMP/safe_env.body" "safe .env is not replaced by a fake file"
+expect_contains "/_internal/login" "$TMP/safe_env.headers" "safe .env links to honeypot sign-in"
+status=$(request safe_service "$SAFE_BASE/.service-account")
+expect_eq "$status" 404 "safe .service-account stays 404"
+expect_contains "/_internal/login" "$TMP/safe_service.headers" "safe .service-account links to honeypot sign-in"
+status=$(request safe_unknown "$SAFE_BASE/missing-page")
+expect_eq "$status" 404 "safe unknown path stays 404"
+[[ -z "$(grep -i '^link:' "$TMP/safe_unknown.headers" || true)" ]] || fail "safe unknown path gained a honeypot link"
+status=$(request safe_login "$SAFE_BASE/_internal/login")
+expect_eq "$status" 200 "honeypot sign-in page status"
+expect_contains "<form" "$TMP/safe_login.body" "honeypot sign-in form"
+expect_contains "name=\"token\"" "$TMP/safe_login.body" "honeypot token field"
+expect_contains "/_internal/login" "$TMP/safe_login.body" "honeypot form action"
+status=$(request safe_login_post -X POST -H "Content-Type: application/x-www-form-urlencoded" --data "token=$LURE_TOKEN" "$SAFE_BASE/_internal/login")
+sleep 0.1
+expect_contains '"event":"secret_replay"' "$TMP/safe.log" "honeypot token replay event"
+expect_contains "${LURE_TOKEN:0:32}" "$TMP/safe.log" "honeypot replay token id logged"
+pass "safe default returns linked 404s and the honeypot form detects fake tokens"
 
 echo "verify: all checks passed"

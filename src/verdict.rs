@@ -4,7 +4,7 @@
 
 use std::net::IpAddr;
 
-use crate::config::{Config, DecoyWhen, Mode};
+use crate::config::{Aggressiveness, Config, DecoyWhen, Mode};
 use crate::flags::{ActorClass, is_private_or_loopback};
 use crate::routes::RouteStatus;
 use crate::trap::{Trap, under};
@@ -190,6 +190,19 @@ pub fn match_trap(config: &Config, path: &str) -> Option<Trap> {
     trap_enabled(config, Trap::for_path_with_prefix(path, &config.prefix))
 }
 
+pub fn match_trap_for_aggressiveness(config: &Config, path: &str) -> Option<Trap> {
+    match config.aggressiveness {
+        Aggressiveness::Safe => {
+            if under(path, &config.prefix) {
+                match_trap(config, path)
+            } else {
+                trap_enabled(config, Trap::safe_probe(path))
+            }
+        }
+        Aggressiveness::Balanced | Aggressiveness::Aggressive => match_trap(config, path),
+    }
+}
+
 pub fn decide(ctx: &Context<'_>) -> Decision {
     let forward = Decision {
         action: Action::Forward,
@@ -280,6 +293,26 @@ pub fn decide(ctx: &Context<'_>) -> Decision {
 }
 
 fn decoy_trap(ctx: &Context<'_>) -> Option<Trap> {
+    if ctx.route_status == RouteStatus::Owned {
+        return None;
+    }
+    if ctx.config.aggressiveness == Aggressiveness::Safe {
+        if under(ctx.path, &ctx.config.prefix) {
+            return if matching_trap_disabled(ctx) {
+                None
+            } else {
+                ctx.trap
+            };
+        }
+        if ctx.trap.is_some() {
+            return None;
+        }
+        return if ctx.config.decoy_when == DecoyWhen::Always {
+            fallback_trap(ctx.config)
+        } else {
+            None
+        };
+    }
     match ctx.route_status {
         RouteStatus::Owned => None,
         RouteStatus::Missing => {
@@ -293,6 +326,7 @@ fn decoy_trap(ctx: &Context<'_>) -> Option<Trap> {
             if let Some(trap) = ctx.trap {
                 Some(trap)
             } else if ctx.config.decoy_when == DecoyWhen::Always
+                || ctx.config.aggressiveness == Aggressiveness::Aggressive
                 || (ctx.flagged && ctx.config.mode == Mode::Decoy)
             {
                 fallback_trap(ctx.config)
@@ -352,7 +386,10 @@ mod tests {
     use crate::trap::Trap;
 
     fn config(extra: &[(&str, &str)]) -> Config {
-        let base = [("LESHY_UPSTREAM", "http://app:3000")];
+        let base = [
+            ("LESHY_UPSTREAM", "http://app:3000"),
+            ("LESHY_AGGRESSIVENESS", "balanced"),
+        ];
         Config::from_vars(
             base.iter()
                 .chain(extra)
@@ -556,5 +593,70 @@ mod tests {
         assert!(is_injection("id=1%27%20or%20true"));
         assert!(is_traversal("path=%2e%2e%2fetc"));
         assert!(!is_injection("page=2"));
+    }
+    #[test]
+    fn safe_mode_returns_404_without_fake_file_decoy() {
+        let config = config(&[("LESHY_AGGRESSIVENESS", "safe")]);
+        let mut context = ctx(&config, Some(Trap::DotEnv));
+        context.path = "/.env";
+        let decision = decide(&context);
+        assert_eq!(decision.action, Action::Forward);
+        assert_eq!(decision.decoy_on_not_found, None);
+        let mut unknown = ctx(&config, None);
+        unknown.path = "/missing";
+        unknown.flagged = true;
+        assert_eq!(decide(&unknown).decoy_on_not_found, None);
+    }
+
+    #[test]
+    fn safe_mode_keeps_prefix_honeypot_and_always_widening() {
+        let config = config(&[("LESHY_AGGRESSIVENESS", "safe")]);
+        let mut login = ctx(&config, Some(Trap::Honeypot));
+        login.path = "/_internal/login";
+        assert_eq!(decide(&login).decoy_on_not_found, Some(Trap::Honeypot));
+        let widened = config_with(&config, &[("LESHY_DECOY_WHEN", "always")]);
+        let mut unknown = ctx(&widened, None);
+        unknown.path = "/missing";
+        assert_eq!(decide(&unknown).decoy_on_not_found, Some(Trap::Fallback));
+    }
+
+    #[test]
+    fn aggressive_mode_widens_untracked_404s() {
+        let config = config(&[("LESHY_AGGRESSIVENESS", "aggressive")]);
+        let mut context = ctx(&config, None);
+        context.path = "/missing";
+        assert_eq!(decide(&context).decoy_on_not_found, Some(Trap::Fallback));
+    }
+
+    fn config_with(_base: &Config, extra: &[(&str, &str)]) -> Config {
+        let mut values: Vec<(String, String)> = vec![
+            ("LESHY_UPSTREAM".to_owned(), "http://app:3000".to_owned()),
+            ("LESHY_AGGRESSIVENESS".to_owned(), "safe".to_owned()),
+        ];
+        for (name, value) in extra {
+            values.push(((*name).to_owned(), (*value).to_owned()));
+        }
+        Config::from_vars(values).unwrap()
+    }
+
+    #[test]
+    fn safe_probe_matching_is_curated() {
+        let config = config(&[("LESHY_AGGRESSIVENESS", "safe")]);
+        assert_eq!(
+            super::match_trap_for_aggressiveness(&config, "/.env"),
+            Some(Trap::DotEnv)
+        );
+        assert_eq!(
+            super::match_trap_for_aggressiveness(&config, "/.service-account"),
+            Some(Trap::CloudConfig)
+        );
+        assert_eq!(
+            super::match_trap_for_aggressiveness(&config, "/openapi.json"),
+            None
+        );
+        assert_eq!(
+            super::match_trap_for_aggressiveness(&config, "/_internal/login"),
+            Some(Trap::Honeypot)
+        );
     }
 }

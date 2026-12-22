@@ -94,6 +94,7 @@ fn lures_files(key: &[u8], origin: &str, prefix: &str) -> Vec<(String, String)> 
             "ADMIN_API_URL={origin}{prefix}/admin\n",
             "ADMIN_API_KEY={admin_key}\n",
             "AUTH_TOKEN_URL={origin}{prefix}/token\n",
+            "AUTH_LOGIN_URL={origin}{prefix}/login\n",
             "AUTH_CLIENT_ID=svc-{org}\n",
             "AUTH_CLIENT_SECRET={auth_secret}\n",
             "AWS_ACCESS_KEY_ID=AKIA{aws_id}\n",
