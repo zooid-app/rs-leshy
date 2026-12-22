@@ -29,9 +29,9 @@ Every strategy found in the references, and where it went. Sources: C = Chicane,
 | Allow lists, scanner and monitor tokens | C, S | response-actions |
 | Shadowed writes, form render proof, action sequences | C | response-actions |
 | Decoy virtual hosts, taint across hosts | C | response-actions |
-| Intent probes, slow down and stop responses | C, S | response-actions |
+| Slow down and stop responses | C, S | agent-confusion, slowdown |
 | Lures wired to endpoints that capture use | C, T | lure-hooks |
-| Agent detection by injection, prompt stealing | M, H | prompt-capture |
+| Injected instructions that derail attacking agents | C, S, M | agent-confusion |
 | Job polling, retry hints, context filling, fake success | S, M | slowdown |
 | Routing confirmed attackers to a shadow copy | G | shadow-upstream |
 | Observe first rollout | C | detection-response (`report`) |
@@ -65,6 +65,7 @@ Every strategy found in the references, and where it went. Sources: C = Chicane,
 | Making the attacker's machine run code or connect back | M | Attacks the other side |
 | Response timing to tell agents from people | H | Weak on its own; cadence only labels |
 | LLM planning decoys from your source | G | Third party model |
+| Intent probes and prompt stealing | C, H | Nothing is collected from clients |
 
 ## Not fully read
 

@@ -14,7 +14,7 @@ The system SHALL give each planted credential a reason to be used and an endpoin
 ### Requirement: Hook endpoints are answered by leshy alone
 The system SHALL reserve the `LESHY_PREFIX` path, default `/_internal`, for the maze and hook endpoints and SHALL never forward requests under it in `decoy` and `block` mode.
 
-#### Scenario: Captured input stays put
+#### Scenario: Hook input stays put
 - **WHEN** an agent posts to a hook endpoint
 - **THEN** the upstream receives nothing
 

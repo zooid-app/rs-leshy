@@ -54,7 +54,7 @@ A trap is a function from (verdict input, derived values) to a response, plus op
 
 ## Attack surface
 
-The public port parses HTTP/1.1 (hyper), compares paths and header values, and on trap paths reads at most 16 KiB of body and pulls a few fields out of it. That field extraction for GraphQL, MCP and the multi step gate is the largest parser we own; it never builds a document tree and gets fuzzed. Bounded by header size, connection count and deadlines. No outbound connection except the upstream and, if set, the shadow upstream. Captured text is attacker controlled and reaches the log pipeline, so it is capped and escaped, and whoever reads it, person or model, must treat it as untrusted. `unsafe` is forbidden in our code; tokio and hyper contain it.
+The public port parses HTTP/1.1 (hyper), compares paths and header values, and on trap paths reads at most 16 KiB of body and pulls a few fields out of it. That field extraction for GraphQL, MCP and the multi step gate is the largest parser we own; it never builds a document tree and gets fuzzed. Bounded by header size, connection count and deadlines. No outbound connection except the upstream and, if set, the shadow upstream. `unsafe` is forbidden in our code; tokio and hyper contain it.
 
 An open WebSocket is an uninspected byte stream to the upstream. It counts against the connection limit and closes after the idle timeout with no bytes in either direction.
 
@@ -69,7 +69,7 @@ No software stays safe for 100 years untouched. What this design buys is few thi
 - [A secret replayed inside a WebSocket frame, or a client flagged while its tunnel is open] → accepted: only the handshake is checked, and open tunnels are not cut.
 - [A quiet WebSocket is closed by the idle timeout] → applications ping, or the operator raises `LESHY_IDLE_TIMEOUT_MS`.
 - [A real user is wrongly flagged and their writes are shadowed] → silent data loss, so shadowing is opt in and every shadowed write is logged.
-- [Capture records a legitimate user's assistant, with private data in its prompt] → off by default, only on trap surfaces, capped. The operator owns retention and whether collecting it is lawful where they are.
+- [A real person is flagged and sees injected text] → only in responses leshy generates, unless link injection is on; `LESHY_DISRUPTION=false` turns it off.
 - [A capable agent recognises the decoys] → per-deployment variation makes a shared fingerprint harder, but the general shape of a compiled-in decoy stays recognisable; accepted. A secret replayed through leshy is still caught.
 - [A decoy `.internal` name matches a real host] → the random part makes it unlikely.
 - [A fake secret used directly against a third party is never seen] → accepted; only replays through leshy are detected.

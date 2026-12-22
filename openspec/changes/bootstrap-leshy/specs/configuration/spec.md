@@ -29,11 +29,11 @@ The system SHALL read `LESHY_WAVE_THRESHOLD`, `LESHY_WAVE_WINDOW_SECS`, `LESHY_A
 - **THEN** that threshold is used
 
 ### Requirement: Deception settings
-The system SHALL read `LESHY_TARPIT_MS`, `LESHY_INJECT_LINKS`, `LESHY_DECOY_HOSTS`, `LESHY_DISRUPTION`, `LESHY_CAPTURE`, `LESHY_PUBLIC_URL`, `LESHY_PREFIX` from the environment.
+The system SHALL read `LESHY_TARPIT_MS`, `LESHY_INJECT_LINKS`, `LESHY_DECOY_HOSTS`, `LESHY_DISRUPTION`, `LESHY_PUBLIC_URL`, `LESHY_PREFIX` from the environment.
 
 #### Scenario: Deception settings
 - **WHEN** only the upstream is set
-- **THEN** there is no tarpit, link injection, disruption or capture
+- **THEN** there is no tarpit or link injection, and disruption reaches only flagged agents
 
 ### Requirement: Write and routing settings
 The system SHALL read `LESHY_SHADOW_WRITES`, `LESHY_PROTECTED_WRITES`, `LESHY_FORM_ROUTES`, `LESHY_SEQUENCES`, `LESHY_SHADOW_UPSTREAM` from the environment.

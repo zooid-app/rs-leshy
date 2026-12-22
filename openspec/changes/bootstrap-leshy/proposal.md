@@ -23,9 +23,9 @@ Autonomous agents now probe applications for secrets and weak routes. Blocking t
 - `maze`: generated pages, tarpit and hidden links.
 - `interactive-traps`: fake authentication, GraphQL, MCP and cloud APIs.
 - `attack-detection`: probes, attack waves and actor classes.
-- `response-actions`: allow and block lists, shadowed writes, decoy hosts, disruption.
+- `response-actions`: allow and block lists, shadowed writes, decoy hosts.
 - `lure-hooks`: wiring from each lure to an endpoint that receives its use.
-- `prompt-capture`: asking agents for their instructions, opt in.
+- `agent-confusion`: injected nonsense for flagged agents; nothing collected.
 - `slowdown`: making agents wait and spend.
 - `shadow-upstream`: sending flagged clients to a copy.
 - `detection-response`: client identity, flagging and modes.

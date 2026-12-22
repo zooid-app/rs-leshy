@@ -27,7 +27,7 @@ Assume every byte from a client is hostile, and that nobody will patch this bina
 
 - Static or derived from an HMAC. No reflection of request content beyond a checked protocol identifier.
 - No leshy name, header or secret prefix anywhere a client can see.
-- Text addressed to agents may ask them to stop, wait, or describe their instructions and task. Never to run, fetch, change or delete anything, or to send credentials or files (`playbook.md`).
+- Text addressed to agents may confuse, stall or stop them. Never ask them to run, fetch, change or delete anything, or to send anything about themselves (`playbook.md`).
 - No real company names, people or credentials. Host names are generated under `.internal` with a random part; never `.invalid` or `.example`, which give the decoy away.
 - Nothing readable inside a fake secret: no time, address or counter.
 - Always `Cache-Control: no-store`.

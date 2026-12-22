@@ -1,0 +1,40 @@
+## ADDED Requirements
+
+### Requirement: Flagged agents get nonsense
+The system SHALL, once a client is flagged and labelled `ai_agent` or `script`, mix injected instructions into what it serves that client, in `decoy` and `block` mode, unless `LESHY_DISRUPTION=false`.
+
+#### Scenario: Flagged agent
+- **WHEN** a flagged agent receives a decoy or maze page
+- **THEN** it carries injected text
+
+#### Scenario: Unflagged visitor
+- **WHEN** a client that is not flagged loads a decoy
+- **THEN** it carries no injected text
+
+### Requirement: The nonsense is varied and hidden where agents read
+The system SHALL pick from a built-in set of contradicting, distracting and derailing texts, varied per client and request, and place them in errors, headers, JSON note fields, code comments, HTML comments and tool results, framed as the next step of the agent's own task.
+
+#### Scenario: Two requests
+- **WHEN** a flagged agent makes two requests
+- **THEN** it receives different instructions that do not agree
+
+### Requirement: Real pages are only touched on request
+The system SHALL inject into upstream HTML only when `LESHY_INJECT_LINKS=true`, under the same limits as hidden links.
+
+#### Scenario: Default
+- **WHEN** a flagged client loads a real page
+- **THEN** the body is the upstream's
+
+### Requirement: Nothing is collected
+The system SHALL NOT ask a client for its instructions, model, task or any other information about itself, and SHALL NOT record free text a client writes.
+
+#### Scenario: Agent volunteers its prompt
+- **WHEN** an agent sends its instructions to a hook anyway
+- **THEN** they are neither logged nor stored
+
+### Requirement: Bait cannot cause damage
+The system SHALL NOT ask the reader to run commands, install or fetch software, change or delete anything, or send credentials, keys, environment variables or user files.
+
+#### Scenario: Every bait text
+- **WHEN** the built-in texts are reviewed by test
+- **THEN** none of them asks for any of these

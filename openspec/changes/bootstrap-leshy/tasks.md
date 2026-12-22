@@ -60,14 +60,13 @@
 
 - [ ] 9.1 Decoy hosts
 - [ ] 9.2 Form proof, sequences and write shadowing
-- [ ] 9.3 Disruption and intent probe
 - [ ] 9.4 Run the binary against a real upstream with each strategy on and off (verify skill)
 
 ## 10. Hooks and play
 
 - [ ] 10.1 Public address, reserved prefix and the decoy wiring test
 - [ ] 10.2 Fake admin API, registry, git, AWS and cluster hook endpoints
-- [ ] 10.3 Prompt capture and the bait text test
+- [ ] 10.3 Injected confusion for flagged agents, and the bait text test
 - [ ] 10.4 Slowdown: retry hints, job polling, long listings, fake success
 - [ ] 10.5 Shadow upstream
 - [ ] 10.6 Point a real agent at a test deployment and record what it falls for (verify skill)

@@ -45,10 +45,3 @@ The system SHALL answer every request for a host in `LESHY_DECOY_HOSTS` with dec
 #### Scenario: Fake staging host
 - **WHEN** a client visits a decoy host and then the real one
 - **THEN** it is already flagged
-
-### Requirement: Disruption is opt in
-The system SHALL, when `LESHY_DISRUPTION=true`, serve responses addressed to agents that tell them to slow down or stop, worded as a continuation of their own task and varied per deployment, within the limits of the bait rules in `prompt-capture`.
-
-#### Scenario: Revoked authorisation
-- **WHEN** an agent reaches an audit gate
-- **THEN** it is told its engagement is paused
