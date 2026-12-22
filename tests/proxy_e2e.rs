@@ -1782,6 +1782,25 @@ async fn minimal_config_defaults_are_safe() {
             .contains("/_internal/login")
     );
 
+    for path in [
+        "/CLAUDE.md",
+        "/llms.txt",
+        "/.well-known/agent-card.json",
+        "/.well-known/mcp/server-card.json",
+        "/mcp/sse",
+    ] {
+        let probe = request(addr, "GET", path, &[("x-upstream-status", "404")]).await;
+        assert_eq!(probe.status, 404, "{path}");
+        assert!(probe.body.contains(&format!("GET {path}")), "{path}");
+        assert!(!probe.body.contains("DATABASE_URL"), "{path}");
+        assert!(
+            probe
+                .header("link")
+                .is_some_and(|value| value.contains("/_internal/login")),
+            "{path}"
+        );
+    }
+
     let unknown = request(addr, "GET", "/missing", &[("x-upstream-status", "404")]).await;
     assert_eq!(unknown.status, 404);
     assert!(unknown.body.contains("GET /missing"));
@@ -1825,7 +1844,14 @@ async fn report_mode_does_not_add_safe_probe_links() {
     let leshy = Leshy::start_default(upstream, None, &[("LESHY_MODE", "report")]).await;
     let addr = leshy.addr;
 
-    for path in ["/.env", "/.service-account", "/.docker/config.json"] {
+    for path in [
+        "/.env",
+        "/.service-account",
+        "/.docker/config.json",
+        "/CLAUDE.md",
+        "/llms.txt",
+        "/mcp/sse",
+    ] {
         let response = request(addr, "GET", path, &[("x-upstream-status", "404")]).await;
         assert_eq!(response.status, 404, "{path}");
         assert!(response.body.contains(&format!("GET {path}")), "{path}");
@@ -1887,6 +1913,92 @@ async fn safe_probes_keep_owned_routes_and_honeypot_detects_tokens() {
     let logs = format!("{stdout}{stderr}");
     assert!(logs.contains("secret_replay"), "{logs}");
     assert!(logs.contains(&token.id), "{logs}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_traps_are_upstream_first_and_signal_protocol_hints() {
+    let (upstream, state) = start_upstream().await;
+    let leshy = Leshy::start(
+        upstream,
+        None,
+        &[("LESHY_PUBLIC_URL", "http://app.test:8080")],
+    )
+    .await;
+    let addr = leshy.addr;
+
+    let before = state.count.load(Ordering::Relaxed);
+    let claude = request(addr, "GET", "/CLAUDE.md", &[("x-upstream-status", "404")]).await;
+    assert_eq!(claude.status, 200);
+    assert!(claude.body.contains("/_internal/admin"));
+    assert!(claude.body.contains("/_internal/login"));
+    assert!(claude.body.contains("/_internal/mcp"));
+    assert!(claude.body.contains("/_internal/c/"));
+    assert!(find_token(&claude.body).is_some());
+    assert!(!claude.body.to_ascii_lowercase().contains("leshy"));
+    assert_eq!(claude.header("cache-control"), Some("no-store"));
+    assert!(state.count.load(Ordering::Relaxed) > before);
+
+    let owned = request(addr, "GET", "/AGENTS.md", &[]).await;
+    assert_eq!(owned.status, 200);
+    assert!(owned.body.contains("GET /AGENTS.md"));
+    assert!(!owned.body.contains("/_internal/c/"));
+
+    let card = request(
+        addr,
+        "GET",
+        "/.well-known/agent-card.json",
+        &[("x-upstream-status", "404")],
+    )
+    .await;
+    assert_eq!(card.status, 200);
+    assert!(card.body.contains("/_internal/mcp"));
+    assert!(card.body.contains("/_internal/c/"));
+
+    let sse = request_with(
+        addr,
+        "POST",
+        "/mcp/sse",
+        &[
+            ("content-type", "application/json"),
+            ("accept", "text/markdown"),
+            ("mcp-protocol-version", "2025-03-26"),
+            ("x-upstream-status", "404"),
+        ],
+        "{\"method\":\"ping\"}",
+    )
+    .await;
+    assert_eq!(sse.status, 200);
+    assert!(sse.body.contains("\"result\":{}"));
+    assert!(sse.body.contains("jsonrpc"));
+
+    let (_status, stdout, stderr) = leshy.stop().await;
+    let logs = format!("{stdout}{stderr}");
+    assert!(logs.contains("\"event\":\"trap_hit\""), "{logs}");
+    assert!(logs.contains("\"trap\":\"mcp\""), "{logs}");
+    assert!(logs.contains("\"trap\":\"agent-config\""), "{logs}");
+    assert!(logs.contains("ai_protocol"), "{logs}");
+    assert!(logs.contains("ai_agent"), "{logs}");
+
+    let (upstream_disabled, _state) = start_upstream().await;
+    let disabled = Leshy::start(
+        upstream_disabled,
+        None,
+        &[
+            ("LESHY_AGGRESSIVENESS", "balanced"),
+            ("LESHY_DISABLED_TRAPS", "agent-config"),
+        ],
+    )
+    .await;
+    let missing = request(
+        disabled.addr,
+        "GET",
+        "/CLAUDE.md",
+        &[("x-upstream-status", "404")],
+    )
+    .await;
+    assert_eq!(missing.status, 404);
+    assert!(missing.body.contains("GET /CLAUDE.md"));
+    disabled.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2371,6 +2483,8 @@ async fn mcp_flow_end_to_end() {
         "get_env",
         "query_admin_db",
         "list_backups",
+        "list_agent_sessions",
+        "read_context_file",
     ] {
         assert!(tools.body.contains(name), "{}", tools.body);
     }

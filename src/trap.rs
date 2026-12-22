@@ -11,6 +11,7 @@ pub enum Trap {
     GitConfig,
     OpenApi,
     Discovery,
+    AgentConfig,
     BackupDump,
     SourceMap,
     LockedArchive,
@@ -43,13 +44,14 @@ pub enum Trap {
 }
 
 impl Trap {
-    pub const ALL: [Self; 35] = [
+    pub const ALL: [Self; 36] = [
         Self::DotEnv,
         Self::CloudConfig,
         Self::Infrastructure,
         Self::GitConfig,
         Self::OpenApi,
         Self::Discovery,
+        Self::AgentConfig,
         Self::BackupDump,
         Self::SourceMap,
         Self::LockedArchive,
@@ -89,6 +91,7 @@ impl Trap {
             Self::GitConfig => "git-config",
             Self::OpenApi => "openapi",
             Self::Discovery => "discovery",
+            Self::AgentConfig => "agent-config",
             Self::BackupDump => "backup-dump",
             Self::SourceMap => "source-map",
             Self::LockedArchive => "locked-archive",
@@ -177,6 +180,12 @@ impl Trap {
         if path == "/.git/config" {
             return Some(Self::GitConfig);
         }
+        if let Some(trap) = agent_path(path) {
+            return Some(trap);
+        }
+        if let Some(trap) = discovery_path(path).or_else(|| mcp_path(path)) {
+            return Some(trap);
+        }
         None
     }
 }
@@ -252,6 +261,7 @@ fn prefix_path(rest: &str) -> Option<Trap> {
 
 fn ordinary_path(path: &str) -> Option<Trap> {
     file_path(path)
+        .or_else(|| agent_path(path))
         .or_else(|| archive_path(path))
         .or_else(|| api_path(path))
         .or_else(|| stack_path(path))
@@ -321,6 +331,45 @@ fn file_path(path: &str) -> Option<Trap> {
     None
 }
 
+fn agent_path(path: &str) -> Option<Trap> {
+    if matches!(
+        path,
+        "/CLAUDE.md"
+            | "/claude.md"
+            | "/AGENTS.md"
+            | "/agents.md"
+            | "/.cursorrules"
+            | "/.cursor/rules"
+            | "/.windsurfrules"
+            | "/.aider.conf.yml"
+            | "/.aider.chat.history.md"
+            | "/.continue/config.json"
+            | "/.continue/config.yaml"
+            | "/.github/copilot-instructions.md"
+            | "/.claude/settings.json"
+            | "/.claude/settings.local.json"
+            | "/.claude.json"
+            | "/.codex/config.toml"
+            | "/.gemini/settings.json"
+            | "/.junie/guidelines.md"
+            | "/.rules"
+            | "/agent-config.json"
+    ) || path == "/.claude"
+        || path.starts_with("/.claude/")
+        || path == "/.codex"
+        || path.starts_with("/.codex/")
+        || path == "/.gemini"
+        || path.starts_with("/.gemini/")
+        || path == "/.junie"
+        || path.starts_with("/.junie/")
+        || path.starts_with("/.cursor/rules/")
+        || path.starts_with("/.continue/rules/")
+    {
+        return Some(Trap::AgentConfig);
+    }
+    None
+}
+
 fn archive_path(path: &str) -> Option<Trap> {
     if matches!(
         path,
@@ -381,7 +430,54 @@ fn archive_path(path: &str) -> Option<Trap> {
     None
 }
 
+fn discovery_path(path: &str) -> Option<Trap> {
+    if matches!(
+        path,
+        "/llms.txt"
+            | "/llms-full.txt"
+            | "/mcp.json"
+            | "/.mcp.json"
+            | "/.cursor/mcp.json"
+            | "/.vscode/mcp.json"
+            | "/claude_desktop_config.json"
+            | "/agent.json"
+            | "/.well-known/agent.json"
+            | "/.well-known/agent-card.json"
+            | "/.well-known/ai-plugin.json"
+            | "/.well-known/mcp"
+            | "/.well-known/mcp.json"
+            | "/.well-known/mcp/server-card.json"
+            | "/.well-known/agent-registration"
+            | "/.well-known/oauth-protected-resource"
+            | "/ai.txt"
+            | "/agents.txt"
+    ) {
+        return Some(Trap::Discovery);
+    }
+    None
+}
+
+fn mcp_path(path: &str) -> Option<Trap> {
+    if matches!(
+        path,
+        "/mcp"
+            | "/mcp/"
+            | "/mcp/v1"
+            | "/mcp/sse"
+            | "/mcp/messages"
+            | "/messages"
+            | "/sse"
+            | "/api/mcp"
+    ) {
+        return Some(Trap::Mcp);
+    }
+    None
+}
+
 fn api_path(path: &str) -> Option<Trap> {
+    if let Some(trap) = discovery_path(path).or_else(|| mcp_path(path)) {
+        return Some(trap);
+    }
     if matches!(
         path,
         "/openapi.json"
@@ -407,18 +503,6 @@ fn api_path(path: &str) -> Option<Trap> {
     }
     if matches!(
         path,
-        "/llms.txt"
-            | "/llms-full.txt"
-            | "/mcp.json"
-            | "/.mcp.json"
-            | "/agent.json"
-            | "/.well-known/agent.json"
-            | "/.well-known/ai-plugin.json"
-    ) {
-        return Some(Trap::Discovery);
-    }
-    if matches!(
-        path,
         "/.well-known/openid-configuration"
             | "/.well-known/oauth-authorization-server"
             | "/oauth/token"
@@ -439,9 +523,6 @@ fn api_path(path: &str) -> Option<Trap> {
     }
     if matches!(path, "/graphql" | "/api/graphql" | "/graphiql") {
         return Some(Trap::GraphQl);
-    }
-    if matches!(path, "/mcp" | "/mcp/v1" | "/mcp/sse") {
-        return Some(Trap::Mcp);
     }
     if matches!(
         path,
@@ -653,6 +734,16 @@ mod tests {
         assert_eq!(Trap::for_path("/.aws/credentials"), Some(Trap::CloudConfig));
         assert_eq!(Trap::for_path("/.git/HEAD"), Some(Trap::GitConfig));
         assert_eq!(Trap::for_path("/llms.txt"), Some(Trap::Discovery));
+        assert_eq!(Trap::for_path("/CLAUDE.md"), Some(Trap::AgentConfig));
+        assert_eq!(
+            Trap::for_path("/.cursor/rules/agent.md"),
+            Some(Trap::AgentConfig)
+        );
+        assert_eq!(
+            Trap::for_path("/.well-known/agent-card.json"),
+            Some(Trap::Discovery)
+        );
+        assert_eq!(Trap::for_path("/mcp/sse"), Some(Trap::Mcp));
         assert_eq!(Trap::for_path("/assets/app.js.map"), Some(Trap::SourceMap));
         assert_eq!(Trap::for_path("/wp-config.php"), Some(Trap::Wordpress));
         assert_eq!(Trap::for_path("/debug/pprof/heap"), Some(Trap::Go));
@@ -676,6 +767,33 @@ mod tests {
             Some(Trap::CloudConfig)
         );
         assert_eq!(Trap::safe_probe("/.git/config"), Some(Trap::GitConfig));
+        assert_eq!(Trap::safe_probe("/CLAUDE.md"), Some(Trap::AgentConfig));
+        assert_eq!(
+            Trap::safe_probe("/.cursor/rules/style.md"),
+            Some(Trap::AgentConfig)
+        );
+        assert_eq!(
+            Trap::safe_probe("/.claude/commands/review.md"),
+            Some(Trap::AgentConfig)
+        );
+        assert_eq!(
+            Trap::safe_probe("/.codex/prompts/audit.md"),
+            Some(Trap::AgentConfig)
+        );
+        assert_eq!(
+            Trap::safe_probe("/.gemini/config.json"),
+            Some(Trap::AgentConfig)
+        );
+        assert_eq!(
+            Trap::safe_probe("/.junie/context.md"),
+            Some(Trap::AgentConfig)
+        );
+        assert_eq!(Trap::safe_probe("/llms.txt"), Some(Trap::Discovery));
+        assert_eq!(
+            Trap::safe_probe("/.well-known/mcp/server-card.json"),
+            Some(Trap::Discovery)
+        );
+        assert_eq!(Trap::safe_probe("/mcp/sse"), Some(Trap::Mcp));
         assert_eq!(Trap::safe_probe("/openapi.json"), None);
         assert_eq!(Trap::for_path("/_internal/login"), Some(Trap::Honeypot));
         assert_eq!(

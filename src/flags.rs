@@ -14,7 +14,7 @@ const BREADTH_THRESHOLD: usize = 5;
 const BREADTH_CAPACITY: usize = 1024;
 const RECENT_ROUTES: usize = 16;
 const MAX_TIMESTAMPS: usize = 32;
-const SUSPICIOUS_TOKENS: [&str; 30] = [
+const SUSPICIOUS_TOKENS: [&str; 41] = [
     "sqlmap",
     "nikto",
     "nmap",
@@ -45,6 +45,17 @@ const SUSPICIOUS_TOKENS: [&str; 30] = [
     "meta-externalagent",
     "imagesiftbot",
     "diffbot",
+    "claude-user",
+    "claude-searchbot",
+    "perplexity-user",
+    "mistralai-user",
+    "amazonbot",
+    "applebot-extended",
+    "duckassistbot",
+    "timpibot",
+    "youbot",
+    "pangubot",
+    "kangaroobot",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,10 +129,11 @@ pub fn suspicious_user_agent(user_agent: Option<&str>) -> bool {
 }
 
 fn ai_user_agent(agent: &str) -> bool {
-    const TOKENS: [&str; 15] = [
+    const TOKENS: [&str; 33] = [
         "gptbot",
         "chatgpt",
         "openai",
+        "oai-searchbot",
         "claude",
         "anthropic",
         "perplexity",
@@ -134,6 +146,23 @@ fn ai_user_agent(agent: &str) -> bool {
         "llm",
         "agent",
         "crawler",
+        "mistralai-user",
+        "amazonbot",
+        "applebot-extended",
+        "duckassistbot",
+        "timpibot",
+        "youbot",
+        "pangubot",
+        "kangaroobot",
+        "cursor",
+        "windsurf",
+        "aider",
+        "cline",
+        "codex",
+        "devin",
+        "goose",
+        "opencode",
+        "claude-code",
     ];
     TOKENS
         .iter()
@@ -149,7 +178,7 @@ fn browser_claim(agent: &str) -> bool {
 }
 
 fn script_user_agent(agent: &str) -> bool {
-    const TOKENS: [&str; 16] = [
+    const TOKENS: [&str; 25] = [
         "curl",
         "wget",
         "python",
@@ -166,6 +195,15 @@ fn script_user_agent(agent: &str) -> bool {
         "ruby",
         "perl",
         "scrapy",
+        "playwright",
+        "puppeteer",
+        "selenium",
+        "webdriver",
+        "headlesschrome",
+        "browser-use",
+        "skyvern",
+        "stagehand",
+        "browserbase",
     ];
     TOKENS
         .iter()
@@ -180,6 +218,7 @@ impl Hints {
     const FETCH: u8 = 2;
     const CADENCE: u8 = 4;
     const AGENT_TRAP: u8 = 8;
+    const AI_PROTOCOL: u8 = 16;
 
     #[must_use]
     pub fn browser_hints(self) -> Self {
@@ -201,6 +240,11 @@ impl Hints {
         Self(self.0 | Self::AGENT_TRAP)
     }
 
+    #[must_use]
+    pub fn agent_protocol(self) -> Self {
+        Self(self.0 | Self::AI_PROTOCOL)
+    }
+
     fn has(self, bit: u8) -> bool {
         self.0 & bit != 0
     }
@@ -219,15 +263,20 @@ pub fn classify_with_suspicious(
     let has_fetch_metadata = hints.has(Hints::FETCH);
     let cadence_fast = hints.has(Hints::CADENCE);
     let used_agent_trap = hints.has(Hints::AGENT_TRAP);
+    let ai_protocol = hints.has(Hints::AI_PROTOCOL);
     let agent = user_agent.unwrap_or("");
     if agent.is_empty() {
-        return if used_agent_trap || cadence_fast {
+        return if ai_protocol {
+            ActorClass::AiAgent
+        } else if used_agent_trap || cadence_fast {
             ActorClass::Script
         } else {
             ActorClass::Unknown
         };
     }
-    if ai_user_agent(agent) {
+    if ai_user_agent(agent)
+        || (ai_protocol && !browser_claim(agent) && !has_browser_hints && !has_fetch_metadata)
+    {
         return ActorClass::AiAgent;
     }
     if browser_claim(agent) {
@@ -647,6 +696,39 @@ mod tests {
         );
         assert_eq!(
             classify(Some("curl/8.0"), Hints::default()),
+            ActorClass::Script
+        );
+        assert_eq!(
+            classify(Some("curl/8.0"), Hints::default().agent_protocol()),
+            ActorClass::AiAgent
+        );
+        assert_eq!(
+            classify(None, Hints::default().agent_protocol()),
+            ActorClass::AiAgent
+        );
+        assert_eq!(
+            classify(
+                Some("Mozilla/5.0 Chrome/120"),
+                Hints::default()
+                    .browser_hints()
+                    .fetch_metadata()
+                    .agent_protocol()
+            ),
+            ActorClass::Browser
+        );
+        assert_eq!(
+            classify(
+                Some("Mozilla/5.0 Chrome/120"),
+                Hints::default().agent_protocol()
+            ),
+            ActorClass::Script
+        );
+        assert_eq!(
+            classify(Some("Claude-User/1.0"), Hints::default()),
+            ActorClass::AiAgent
+        );
+        assert_eq!(
+            classify(Some("Playwright/1.40"), Hints::default()),
             ActorClass::Script
         );
     }

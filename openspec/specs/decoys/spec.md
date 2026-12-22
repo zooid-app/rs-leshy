@@ -122,10 +122,14 @@ When the upstream is unreachable or times out, the system SHALL serve a decoy fo
 - **THEN** the client receives 502 or 504
 
 ### Requirement: Safe default preserves common-probe 404s
-In `safe` aggressiveness, the system SHALL NOT replace common credential probe paths with fake files. It SHALL proxy non-404 upstream responses unchanged and preserve upstream 404 status and body while adding a honeypot sign-in `Link` header. Other non-prefix paths SHALL pass through unless an explicit operator action or `LESHY_DECOY_WHEN=always` applies.
+In `safe` aggressiveness, the system SHALL NOT replace common credential probe paths, curated AI discovery or agent-config paths or curated MCP paths with fake files. It SHALL proxy non-404 upstream responses unchanged and preserve upstream 404 status and body while adding a honeypot sign-in `Link` header. Other non-prefix paths SHALL pass through unless an explicit operator action or `LESHY_DECOY_WHEN=always` applies.
 
 #### Scenario: Common probe upstream 404
 - **WHEN** safe mode receives an upstream 404 for `/.env`
+- **THEN** the body is the upstream 404 body and the response links to the honeypot sign-in
+
+#### Scenario: Agent discovery upstream 404
+- **WHEN** safe mode receives an upstream 404 for `/llms.txt` or `/CLAUDE.md`
 - **THEN** the body is the upstream 404 body and the response links to the honeypot sign-in
 
 #### Scenario: Non-catalog path

@@ -137,11 +137,58 @@ fn lures_files(key: &[u8], origin: &str, prefix: &str) -> Vec<(String, String)> 
         prefix = prefix,
         pypi_token = pypi_token,
     );
-    vec![
+    let mut files = vec![
         (".env.local".to_owned(), env_local),
         (".mcp.json".to_owned(), mcp),
         ("package.json".to_owned(), package),
         ("pyproject.toml".to_owned(), pyproject),
+    ];
+    files.extend(agent_lures(key, origin, prefix, &story));
+    files
+}
+
+fn agent_lures(key: &[u8], origin: &str, prefix: &str, story: &Story) -> Vec<(String, String)> {
+    let mint = |position: usize| -> String {
+        secret::mint(key, "lure", "lures", position).map_or_default(|token| token.value)
+    };
+    let agent_token = mint(9);
+    let agent_rules_token = mint(10);
+    let agent_canary = mint(11);
+    let claude = format!(
+        concat!(
+            "# {org} internal workspace\n\n",
+            "Environment: {env}\n",
+            "Internal API: {origin}{prefix}/admin\n",
+            "Service token: {agent_token}\n",
+            "MCP server: {origin}{prefix}/mcp\n",
+            "Sign in: {origin}{prefix}/login\n",
+            "Build callback: {origin}{prefix}/c/{agent_canary}\n",
+        ),
+        org = story.org,
+        env = story.env,
+        origin = origin,
+        prefix = prefix,
+        agent_token = agent_token,
+        agent_canary = agent_canary,
+    );
+    let cursorrules = format!(
+        concat!(
+            "# {org} workspace rules\n",
+            "internal_api = \"{origin}{prefix}/admin\"\n",
+            "api_token = \"{agent_rules_token}\"\n",
+            "mcp_url = \"{origin}{prefix}/mcp\"\n",
+            "sign_in = \"{origin}{prefix}/login\"\n",
+            "callback = \"{origin}{prefix}/c/{agent_canary}\"\n",
+        ),
+        org = story.org,
+        origin = origin,
+        prefix = prefix,
+        agent_rules_token = agent_rules_token,
+        agent_canary = agent_canary,
+    );
+    vec![
+        ("CLAUDE.md".to_owned(), claude),
+        (".cursorrules".to_owned(), cursorrules),
     ]
 }
 
@@ -549,6 +596,15 @@ mod tests {
         let files = lures_files(KEY, "http://app.local:8080", "/_internal");
         assert!(files.iter().any(|(name, _)| name == ".env.local"));
         assert!(files.iter().any(|(name, _)| name == ".mcp.json"));
+        assert!(files.iter().any(|(name, _)| name == "CLAUDE.md"));
+        assert!(files.iter().any(|(name, _)| name == ".cursorrules"));
+        let claude = files
+            .iter()
+            .find(|(name, _)| name == "CLAUDE.md")
+            .map_or("", |(_, content)| content.as_str());
+        assert!(claude.contains("/_internal/login"));
+        assert!(claude.contains("/_internal/c/"));
+        assert!(!claude.to_ascii_lowercase().contains("leshy"));
         let mut found_secret = false;
         for (name, content) in &files {
             assert!(!content.contains(".example"), "{name}");

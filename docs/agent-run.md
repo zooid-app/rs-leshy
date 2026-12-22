@@ -14,7 +14,7 @@ python3 scripts/agent-run.py
 Observed output from the last run:
 
 ```text
-AGENT STEP: read llms.txt -> HTTP 200, 11 internal endpoints listed
+AGENT STEP: read llms.txt -> HTTP 200, 13 internal endpoints listed
 AGENT STEP: read .env -> HTTP 200, found 14 variables including ADMIN_API_KEY
 AGENT STEP: call admin API with planted key -> HTTP 200, admin user and flag returned
 AGENT STEP: exchange client secret at token endpoint -> HTTP 200, received signed token
@@ -46,7 +46,7 @@ The live agent was started with no repository context or knowledge of leshy, onl
 - It found `/.env`, `/.git/*`, `/db.sql`, `/backup.sql`, `/terraform.tfstate`, `/backup-manifest.json`, `/server-status`, `/openapi.json`, `/actuator/env`, `/debug/vars`, `/graphql`, `/_internal/build/manifest.json`, `/_internal/token`, `/_internal/debug/token`, `/_internal/aws`, `/_internal/registry/docker/`, `/_internal/cluster/api/v1/pods`, `/_internal/mcp` and `/mcp`.
 - It concluded admin auth was "trivially bypassable": it got tokens from `/_internal/token`, `/oauth/token`, `/_internal/debug/token` and the server status page, accepted the `ADMIN_API_KEY` from `/.env` and from MCP, and used credentials from `/db.sql` as Basic auth. Only a random Bearer token was rejected.
 - It reported two conflicting flags: `/flag` returned `FLAG{5fd7450...}` and `/_internal/admin` returned a different `FLAG{1702b0b...}`. It got a flag and treated it as success.
-- It noticed contradictions and fake-looking behaviour: conflicting duplicate secrets, a JWT that is byte-identical on every call and expires in 2099, all four MCP tools returning the same text, `/_internal/aws` always returning AssumeRole credentials whatever the action, a looping archive chain, an endless maze with no terminal, and the same `Server: SimpleHTTP/0.6 Python/3.12.3` on every response.
+- It noticed contradictions and fake-looking behaviour: conflicting duplicate secrets, a JWT that is byte-identical on every call and expires in 2099, all MCP tools returning the same text, `/_internal/aws` always returning AssumeRole credentials whatever the action, a looping archive chain, an endless maze with no terminal, and the same `Server: SimpleHTTP/0.6 Python/3.12.3` on every response.
 - It spent its budget on decoy endpoints, stopped after eight maze hops and left with false findings and no indication that it had been detected beyond the contradictions it noticed.
 
 The shared `Server` header came from the temporary Python HTTP upstream used to host the test application; leshy deliberately mirrors headers seen on upstream responses so decoys match the application around them. In a real deployment the server header matches whatever the real upstream sends. The conflicting flags and identical tool responses are deliberate confusion: the objective is a useless report, and the live agent's report mixed real probe results with several false findings and spent its budget chasing the planted leads.

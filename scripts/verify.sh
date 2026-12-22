@@ -160,6 +160,7 @@ pass "robots.txt keeps crawlers out of the maze"
 
 env -i PATH="$PATH" LESHY_SECRET_KEY="$KEY" "$BIN" lures >"$TMP/lures.txt" 2>"$TMP/lures.err"
 expect_contains "=== .env.local ===" "$TMP/lures.txt" "leshy lures output"
+expect_contains "=== CLAUDE.md ===" "$TMP/lures.txt" "leshy lures agent file"
 expect_contains "ADMIN_API_URL=" "$TMP/lures.txt" "leshy lures admin url"
 LURE_TOKEN=$(grep -A20 '=== .env.local ===' "$TMP/lures.txt" | grep -oE '[0-9a-f]{64}' | head -1)
 [[ -n "$LURE_TOKEN" ]] || fail "leshy lures minted no token"
@@ -414,6 +415,14 @@ expect_contains "/_internal/login" "$TMP/safe_env.headers" "safe .env links to h
 status=$(request safe_service "$SAFE_BASE/.service-account")
 expect_eq "$status" 404 "safe .service-account stays 404"
 expect_contains "/_internal/login" "$TMP/safe_service.headers" "safe .service-account links to honeypot sign-in"
+for pair in "CLAUDE.md:/CLAUDE.md" "llms.txt:/llms.txt" "mcp-sse:/mcp/sse"; do
+  name="${pair%%:*}"
+  path="${pair#*:}"
+  status=$(request "safe_agent_$name" "$SAFE_BASE$path")
+  expect_eq "$status" 404 "safe agent path $path stays 404"
+  expect_not_contains "Internal API:" "$TMP/safe_agent_$name.body" "safe agent path $path is not a fake file"
+  expect_contains "/_internal/login" "$TMP/safe_agent_$name.headers" "safe agent path $path links to honeypot sign-in"
+done
 status=$(request safe_unknown "$SAFE_BASE/missing-page")
 expect_eq "$status" 404 "safe unknown path stays 404"
 [[ -z "$(grep -i '^link:' "$TMP/safe_unknown.headers" || true)" ]] || fail "safe unknown path gained a honeypot link"
@@ -427,5 +436,27 @@ sleep 0.1
 expect_contains '"event":"secret_replay"' "$TMP/safe.log" "honeypot token replay event"
 expect_contains "${LURE_TOKEN:0:32}" "$TMP/safe.log" "honeypot replay token id logged"
 pass "safe default returns linked 404s and the honeypot form detects fake tokens"
+
+AGENT_PORT=$(free_port)
+start_leshy agent "$AGENT_PORT" LESHY_PUBLIC_URL="http://127.0.0.1:$AGENT_PORT" >/dev/null
+AGENT_BASE="http://127.0.0.1:$AGENT_PORT"
+status=$(request claude "$AGENT_BASE/CLAUDE.md")
+expect_eq "$status" 200 "agent-config decoy status"
+expect_contains "Internal API:" "$TMP/claude.body" "agent-config decoy"
+expect_contains "/_internal/login" "$TMP/claude.body" "agent-config sign-in link"
+expect_contains "/_internal/c/" "$TMP/claude.body" "agent-config canary link"
+expect_contains "cache-control: no-store" "$TMP/claude.headers" "agent-config cache header"
+expect_not_contains "leshy" "$TMP/claude.body" "agent-config does not announce leshy"
+status=$(request agent_card "$AGENT_BASE/.well-known/agent-card.json")
+expect_eq "$status" 200 "agent card status"
+expect_contains "/_internal/mcp" "$TMP/agent_card.body" "agent card mcp endpoint"
+expect_contains "/_internal/c/" "$TMP/agent_card.body" "agent card canary link"
+status=$(request mcp_sse -H "Accept: text/markdown" -H "MCP-Protocol-Version: 2025-03-26" "$AGENT_BASE/mcp/sse")
+expect_eq "$status" 200 "mcp sse trap status"
+expect_contains '"jsonrpc"' "$TMP/mcp_sse.body" "mcp sse response"
+sleep 0.1
+expect_contains '"ai_protocol"' "$TMP/agent.log" "protocol signal logged"
+expect_contains '"actor_class":"ai_agent"' "$TMP/agent.log" "protocol actor class logged"
+pass "agent-config, agent cards and MCP protocol probes are trapped and classified"
 
 echo "verify: all checks passed"

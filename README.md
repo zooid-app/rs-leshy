@@ -65,7 +65,7 @@ Unknown `LESHY_*` variables, invalid values and a missing upstream stop startup 
 | `LESHY_MODE` | `decoy` | `report` (log only), `decoy`, or `block` (also 403 flagged clients until the flag expires) |
 | `LESHY_DECOY_WHEN` | `not-found` | `not-found` traps eligible upstream 404s; `always` also treats any upstream 404 for a path outside the route table as a trap, but never skips the upstream check or shadows a non-404 |
 | `LESHY_AGGRESSIVENESS` | `safe` | `safe` only watches curated credential probes and returns their upstream 404 with a honeypot link; `balanced` serves catalog decoys on upstream 404; `aggressive` also treats unmatched 404s as trap candidates |
-| `LESHY_DISABLED_TRAPS` | none | comma separated trap ids to disable: `dotenv`, `cloud-config`, `infrastructure`, `git-config`, `openapi`, `discovery`, `backup-dump`, `source-map`, `locked-archive`, `captcha`, `spring`, `wordpress`, `php`, `python`, `rails`, `go`, `internal-api`, `fake-errors`, `fallback`, `maze`, `auth`, `gate`, `graphql`, `mcp`, `cloud-api`, `slowdown`, `hook-admin`, `hook-registry`, `hook-git`, `hook-cloud`, `hook-cluster`, `hook-token`, `canary`, `robots`, `honeypot` |
+| `LESHY_DISABLED_TRAPS` | none | comma separated trap ids to disable: `dotenv`, `cloud-config`, `infrastructure`, `git-config`, `openapi`, `discovery`, `agent-config`, `backup-dump`, `source-map`, `locked-archive`, `captcha`, `spring`, `wordpress`, `php`, `python`, `rails`, `go`, `internal-api`, `fake-errors`, `fallback`, `maze`, `auth`, `gate`, `graphql`, `mcp`, `cloud-api`, `slowdown`, `hook-admin`, `hook-registry`, `hook-git`, `hook-cloud`, `hook-cluster`, `hook-token`, `canary`, `robots`, `honeypot` |
 | `LESHY_PREFIX` | `/_internal` | reserved prefix for maze and hook endpoints; candidate trap paths are still forwarded first and an app response that is not 404 wins |
 | `LESHY_APP_PATHS` | none | comma separated upstream-owned patterns: exact paths, `/api/users/{id}` single-segment templates and trailing `/*` prefixes; setting any pattern makes the route table authoritative |
 | `LESHY_OPENAPI_URL` | off | absolute `http://` URL fetched directly by leshy for route discovery, preferably on a separate internal host or port; only top-level `paths` keys are used and the document is never exposed or proxied |
@@ -103,7 +103,7 @@ Generate a key with `openssl rand -hex 32` and keep it in your secret manager. S
 
 ## Aggressiveness and the safe default
 
-`LESHY_AGGRESSIVENESS` keeps the default conservative. In `safe` mode, only a curated list of common credential probes (`.env` variants, `.service-account`, cloud config files, SSH private keys and `.git/config`) plus reserved-prefix traps are watched. Those paths are still forwarded upstream first; if the app answers 404, leshy returns that 404 unchanged and adds `Link: <{public}{prefix}/login>; rel="sign-in"`. It never serves a fake file for them. Route-table owned paths keep every response, including 404, without the link. Non-safe paths pass through untouched unless an explicit action or `LESHY_DECOY_WHEN=always` applies. `safe` also skips fake error substitution and non-prefix replay substitution.
+`LESHY_AGGRESSIVENESS` keeps the default conservative. In `safe` mode, only a curated list of common credential probes (`.env` variants, `.service-account`, cloud config files, SSH private keys and `.git/config`), curated AI discovery, agent-config and MCP probes (`llms.txt`, agent cards, `CLAUDE.md`, `.cursorrules`, `mcp.json`, `/mcp` paths and related paths) plus reserved-prefix traps are watched. Those paths are still forwarded upstream first; if the app answers 404, leshy returns that 404 unchanged and adds `Link: <{public}{prefix}/login>; rel="sign-in"`. It never serves a fake file for them. Route-table owned paths keep every response, including 404, without the link. Non-safe paths pass through untouched unless an explicit action or `LESHY_DECOY_WHEN=always` applies. `safe` also skips fake error substitution and non-prefix replay substitution.
 
 Choose `LESHY_AGGRESSIVENESS=balanced` to serve catalog decoys on upstream 404 as described below, or `aggressive` to also treat unmatched upstream 404s as fallback trap candidates. Honeypot sign-in is available in every level under `LESHY_PREFIX` (`/login` or `/signin`): GET returns a form accepting email, password or an API token, and POST detects a submitted watermarked token as a replay and returns a plausible signed-in page. Planted files from `leshy lures` include the sign-in URL as `AUTH_LOGIN_URL`.
 
@@ -129,13 +129,19 @@ leshy
 
 Include frontend, static and API routes that your OpenAPI document does not describe, or leave `LESHY_APP_PATHS` and `LESHY_OPENAPI_URL` unset. With no route table, every candidate trap path is still checked upstream first; in `safe` mode common credential probes answer a linked 404, and in `balanced` or `aggressive` mode only an upstream 404 is replaced.
 
+## Agent traps
+
+The catalog covers AI coding-agent context files (`agent-config`: `CLAUDE.md`, `AGENTS.md`, `.cursorrules`, `.cursor/rules/`, `.windsurfrules`, `.aider.conf.yml`, `.continue/config.json`, `.github/copilot-instructions.md`, `.claude/`, `.codex/`, `.gemini/`, `.junie/` and related paths), expanded discovery documents (`llms.txt`, `llms-full.txt`, `ai.txt`, agent cards, MCP server cards, registration and OAuth resource metadata) and expanded MCP transport paths (`/mcp/sse`, `/mcp/messages`, `/sse`, `/messages`, `/api/mcp`). Decoys stay upstream-first and route-table aware. In `balanced` or `aggressive` mode an upstream 404 becomes a watermarked file or document with canary and hook links; in `safe` mode the same probes stay curated 404s with the honeypot link and never fabricate file contents.
+
+Requests carrying `Accept: text/markdown` or AI/MCP protocol headers such as `MCP-Protocol-Version`, `X-LLMs-Txt`, `Anthropic-Version`, `OpenAI-Beta` and `X-Stainless-*` are labelled `ai_agent` in telemetry unless they are full browser requests; when they hit a trap path the event also records an `ai_protocol` signal. The label never decides a response by itself. Decoy bodies never ask the reader to run commands, fetch software, change files or reveal its instructions or credentials.
+
 ## Operating
 
 - Events are one JSON object per line on stdout with `severity`, `message`, `time`, `httpRequest` and fixed `event` values. Alerting recipes for Google Cloud Logging and Prometheus are in [`docs/alerting.md`](docs/alerting.md); the rule file is [`deploy/prometheus/leshy-rules.yml`](deploy/prometheus/leshy-rules.yml) and the GCP policy sample is [`deploy/gcp/secret-replay-alert.json`](deploy/gcp/secret-replay-alert.json).
 - Metrics and `/healthz` are served only on `LESHY_METRICS_LISTEN`; `/metrics` on the public port is forwarded to the app like any other path.
 - If `LESHY_OPENAPI_URL` fails to load or refresh, leshy prints one warning without the document contents and keeps the previous route table; startup still continues with configured patterns or no table.
 - Benchmark methodology, limits and older single-connection numbers are in [`docs/measurements.md`](docs/measurements.md).
-- `leshy lures` prints `.env.local`, `.mcp.json` and workspace manifest files with watermarked secrets for planting outside the proxy; `.env.local` includes the honeypot sign-in URL. It starts no server and writes no files.
+- `leshy lures` prints `.env.local`, `.mcp.json`, `CLAUDE.md`, `.cursorrules` and workspace manifest files with watermarked secrets and hook links for planting outside the proxy; `.env.local` and the agent files include the honeypot sign-in URL. It starts no server and writes no files.
 - Agent walkthroughs, including a scripted baseline and a live language-model run, are in [`docs/agent-run.md`](docs/agent-run.md).
 - A recorded split-screen demo and its reproduction script are in [`docs/demo`](docs/demo/README.md).
 
@@ -180,6 +186,8 @@ python3 scripts/agent-run.py
 - [Nepenthes](https://zadzmo.org/code/nepenthes/) and [Iocaine](https://docs.rs/crate/iocaine/latest): tarpits for crawlers that ignore the rules
 - [Canarytokens](https://canarytokens.org) by Thinkst: a secret that tells you when it is used
 - [Mantis](https://arxiv.org/abs/2410.20911), [Palisade's LLM agent honeypot](https://arxiv.org/abs/2410.13919) and [source-planned honeypots](https://arxiv.org/abs/2611.07611): research on turning agents' credulity against them
+- [Signals Corps prompt-injection header study](https://www.signalscorps.com/blog/prompt-injection-in-http-headers/) and [llms.txt comparison](https://www.signalscorps.com/blog/headers-llms-txt-robots-txt-compared/): AI header and discovery behaviour
+- [Drosera](https://github.com/rod-trent/Drosera), [LobsterHoney](https://lobsterhoney.com/docs/concepts/trap-types/) and [HoneyCrawlPot](https://github.com/Resk-Security/honeycrawlpot): callback tokens, canary credentials and agent-only tripwires
 
 ## License
 

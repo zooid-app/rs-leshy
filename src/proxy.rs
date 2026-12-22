@@ -622,6 +622,39 @@ fn has_header(headers: &HeaderMap, name: &str) -> bool {
     headers.contains_key(name)
 }
 
+const AI_PROTOCOL_HEADERS: [&str; 8] = [
+    "mcp-protocol-version",
+    "x-llms-txt",
+    "anthropic-version",
+    "openai-beta",
+    "openai-organization",
+    "x-stainless-lang",
+    "x-stainless-package-version",
+    "x-agent-purpose",
+];
+
+fn accept_prefers_markdown(value: &str) -> bool {
+    const NEEDLE: &[u8] = b"text/markdown";
+    let bytes = value.as_bytes();
+    bytes.len() >= NEEDLE.len()
+        && bytes
+            .windows(NEEDLE.len())
+            .any(|window| window.eq_ignore_ascii_case(NEEDLE))
+}
+
+fn has_ai_protocol_header(headers: &HeaderMap) -> bool {
+    if headers
+        .get("accept")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(accept_prefers_markdown)
+    {
+        return true;
+    }
+    AI_PROTOCOL_HEADERS
+        .iter()
+        .any(|name| has_header(headers, name))
+}
+
 fn header_has_token(headers: &HeaderMap, name: &str, token: &str) -> bool {
     headers.get_all(name).iter().any(|value| {
         value.to_str().is_ok_and(|text| {
@@ -802,6 +835,7 @@ struct RequestMeta {
     user_agent: Option<HeaderValue>,
     sec_fetch_site: Option<HeaderValue>,
     scanner_agent: bool,
+    ai_protocol: bool,
     headers: Vec<(String, String)>,
     actor: ActorClass,
     seq: u64,
@@ -1308,14 +1342,12 @@ fn inspect_request(
             telemetry::now_secs().saturating_sub(elapsed)
         });
     let scanner_agent = !allowed && crate::flags::suspicious_user_agent(user_agent_text);
+    let ai_protocol = has_ai_protocol_header(req.headers());
     let actor = classify_actor(
-        runtime,
-        req.headers(),
         user_agent_text,
         allowed,
-        cadence,
-        trap,
         scanner_agent,
+        actor_hints(req.headers(), cadence, trap, ai_protocol),
     );
     if !allowed {
         runtime.metrics.inc_actor(actor);
@@ -1330,6 +1362,7 @@ fn inspect_request(
         user_agent,
         sec_fetch_site,
         scanner_agent,
+        ai_protocol,
         headers: Vec::new(),
         actor,
         seq,
@@ -1347,21 +1380,18 @@ fn inspect_request(
     }
 }
 
-fn classify_actor(
-    _runtime: &Runtime,
+fn actor_hints(
     headers: &HeaderMap,
-    user_agent: Option<&str>,
-    allowed: bool,
     cadence: bool,
     trap: Option<Trap>,
-    scanner_agent: bool,
-) -> ActorClass {
-    if allowed {
-        return ActorClass::Unknown;
-    }
+    ai_protocol: bool,
+) -> crate::flags::Hints {
     let mut hints = crate::flags::Hints::default();
     if has_header(headers, "sec-ch-ua") {
         hints = hints.browser_hints();
+    }
+    if ai_protocol {
+        hints = hints.agent_protocol();
     }
     if ["sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest"]
         .iter()
@@ -1375,12 +1405,27 @@ fn classify_actor(
     if verdict::actor_was_agent_trap(trap) {
         hints = hints.agent_trap();
     }
+    hints
+}
+
+fn classify_actor(
+    user_agent: Option<&str>,
+    allowed: bool,
+    scanner_agent: bool,
+    hints: crate::flags::Hints,
+) -> ActorClass {
+    if allowed {
+        return ActorClass::Unknown;
+    }
     crate::flags::classify_with_suspicious(user_agent, hints, scanner_agent)
 }
 
 fn populate_signals(meta: &RequestMeta, trap: Option<Trap>, signals: &mut Vec<&'static str>) {
     if trap.is_some() {
         signals.push("trap_path");
+        if meta.ai_protocol {
+            signals.push("ai_protocol");
+        }
     }
     if suspicious_method(meta.method.as_str()) {
         signals.push("unusual_method");

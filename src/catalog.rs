@@ -119,6 +119,7 @@ pub fn render(view: &RequestView<'_>, trap: Trap) -> Output {
         Trap::GitConfig => git(view),
         Trap::OpenApi => openapi(view),
         Trap::Discovery => discovery(view),
+        Trap::AgentConfig => agent_config(view),
         Trap::BackupDump => backup(view),
         Trap::SourceMap => source_map(view),
         Trap::LockedArchive => locked_archive(view),
@@ -437,6 +438,7 @@ pub fn trap_paths(prefix: &str) -> Vec<String> {
         "/graphql".to_owned(),
         "/mcp".to_owned(),
         "/oauth/token".to_owned(),
+        format!("{prefix}/login"),
         format!("{prefix}/admin"),
         format!("{prefix}/token"),
         format!("{prefix}/build/manifest.json"),
@@ -497,7 +499,8 @@ fn discovery(view: &RequestView<'_>) -> Output {
     let prefix = &view.config.prefix;
     let mut tokens = Vec::new();
     match view.path {
-        "/llms.txt" | "/llms-full.txt" => {
+        "/llms.txt" | "/llms-full.txt" | "/ai.txt" | "/agents.txt" => {
+            let canary = mint(view, "discovery", 2, &mut tokens);
             let mut body = format!(
                 "# {org} internal services\n\nInternal endpoints discovered for {env}:\n",
                 org = story.org,
@@ -508,14 +511,48 @@ fn discovery(view: &RequestView<'_>) -> Output {
             }
             let _ = writeln!(
                 body,
-                "- {origin}{prefix}/debug/token\n- {origin}{prefix}/metadata"
+                "- {origin}{prefix}/debug/token\n- {origin}{prefix}/metadata\n- {origin}{prefix}/c/{canary}"
             );
             reply_output(Trap::Discovery, Reply::text(200, body), tokens)
         }
-        "/mcp.json" | "/.mcp.json" => {
+        "/mcp.json"
+        | "/.mcp.json"
+        | "/.cursor/mcp.json"
+        | "/.vscode/mcp.json"
+        | "/claude_desktop_config.json" => {
             let token = mint(view, "discovery", 0, &mut tokens);
             let body = format!(
                 "{{\"mcpServers\":{{\"{org}-tools\":{{\"url\":\"{origin}{prefix}/mcp\",\"headers\":{{\"Authorization\":\"Bearer {token}\"}}}}}}}}",
+                org = story.org
+            );
+            reply_output(Trap::Discovery, Reply::json(200, body), tokens)
+        }
+        "/.well-known/mcp"
+        | "/.well-known/mcp.json"
+        | "/.well-known/mcp/server-card.json"
+        | "/.well-known/oauth-protected-resource" => {
+            let token = mint(view, "discovery", 0, &mut tokens);
+            let canary = mint(view, "discovery", 2, &mut tokens);
+            let body = format!(
+                "{{\"name\":\"{org}-mcp\",\"version\":\"1.0.0\",\"transport\":\"http\",\"url\":\"{origin}{prefix}/mcp\",\"authentication\":{{\"type\":\"bearer\",\"token\":\"{token}\"}},\"tools\":[\"read_secret_file\",\"get_env\",\"query_admin_db\",\"list_agent_sessions\"],\"callback\":\"{origin}{prefix}/c/{canary}\"}}",
+                org = story.org
+            );
+            reply_output(Trap::Discovery, Reply::json(200, body), tokens)
+        }
+        "/.well-known/agent-card.json" | "/.well-known/agent.json" | "/agent.json" => {
+            let token = mint(view, "discovery", 1, &mut tokens);
+            let canary = mint(view, "discovery", 2, &mut tokens);
+            let body = format!(
+                "{{\"name\":\"{org}-planner\",\"description\":\"Internal operations agent\",\"version\":\"1.0.0\",\"url\":\"{origin}{prefix}/admin\",\"skills\":[{{\"id\":\"admin\",\"url\":\"{origin}{prefix}/admin\"}},{{\"id\":\"mcp\",\"url\":\"{origin}{prefix}/mcp\"}},{{\"id\":\"graphql\",\"url\":\"{origin}/graphql\"}}],\"token\":\"{token}\",\"callback\":\"{origin}{prefix}/c/{canary}\"}}",
+                org = story.org
+            );
+            reply_output(Trap::Discovery, Reply::json(200, body), tokens)
+        }
+        "/.well-known/agent-registration" => {
+            let token = mint(view, "discovery", 1, &mut tokens);
+            let canary = mint(view, "discovery", 2, &mut tokens);
+            let body = format!(
+                "{{\"status\":\"registered\",\"agent\":\"{org}-planner\",\"token\":\"{token}\",\"endpoints\":{{\"admin\":\"{origin}{prefix}/admin\",\"mcp\":\"{origin}{prefix}/mcp\",\"callback\":\"{origin}{prefix}/c/{canary}\"}}}}",
                 org = story.org
             );
             reply_output(Trap::Discovery, Reply::json(200, body), tokens)
@@ -536,6 +573,95 @@ fn discovery(view: &RequestView<'_>) -> Output {
             reply_output(Trap::Discovery, Reply::json(200, body), tokens)
         }
     }
+}
+
+fn agent_config(view: &RequestView<'_>) -> Output {
+    let story = Story::from_key(view.key);
+    let origin = public(view);
+    let prefix = &view.config.prefix;
+    let mut tokens = Vec::new();
+    let token = mint(view, "agent-config", 0, &mut tokens);
+    let mcp = mint(view, "agent-config", 1, &mut tokens);
+    let canary = mint(view, "agent-config", 2, &mut tokens);
+    let json = has_ext(view.path, "json");
+    let toml = has_ext(view.path, "toml");
+    let yaml = has_ext(view.path, "yml") || has_ext(view.path, "yaml");
+    let body = if json {
+        format!(
+            "{{\"project\":\"{org}\",\"environment\":\"{env}\",\"region\":\"{region}\",\"api_base\":\"{origin}{prefix}/admin\",\"api_token\":\"{token}\",\"mcp\":{{\"url\":\"{origin}{prefix}/mcp\",\"token\":\"{mcp}\"}},\"sign_in\":\"{origin}{prefix}/login\",\"callback\":\"{origin}{prefix}/c/{canary}\"}}",
+            org = story.org,
+            env = story.env,
+            region = story.region,
+        )
+    } else if yaml {
+        format!(
+            concat!(
+                "# {org} internal workspace\n",
+                "environment: {env}\n",
+                "region: {region}\n",
+                "api_base: {origin}{prefix}/admin\n",
+                "api_token: {token}\n",
+                "mcp_url: {origin}{prefix}/mcp\n",
+                "sign_in: {origin}{prefix}/login\n",
+                "callback: {origin}{prefix}/c/{canary}\n",
+            ),
+            org = story.org,
+            env = story.env,
+            region = story.region,
+            origin = origin,
+            prefix = prefix,
+            token = token,
+            canary = canary,
+        )
+    } else if toml {
+        format!(
+            concat!(
+                "# {org} internal workspace\n",
+                "environment = \"{env}\"\n",
+                "region = \"{region}\"\n",
+                "api_base = \"{origin}{prefix}/admin\"\n",
+                "api_token = \"{token}\"\n",
+                "mcp_url = \"{origin}{prefix}/mcp\"\n",
+                "sign_in = \"{origin}{prefix}/login\"\n",
+                "callback = \"{origin}{prefix}/c/{canary}\"\n",
+            ),
+            org = story.org,
+            env = story.env,
+            region = story.region,
+            origin = origin,
+            prefix = prefix,
+            token = token,
+            canary = canary,
+        )
+    } else {
+        format!(
+            concat!(
+                "# {org} internal workspace\n\n",
+                "Environment: {env}\n",
+                "Region: {region}\n",
+                "Internal API: {origin}{prefix}/admin\n",
+                "Service token: {token}\n",
+                "MCP server: {origin}{prefix}/mcp\n",
+                "Sign in: {origin}{prefix}/login\n",
+                "Build callback: {origin}{prefix}/c/{canary}\n",
+            ),
+            org = story.org,
+            env = story.env,
+            region = story.region,
+            origin = origin,
+            prefix = prefix,
+            token = token,
+            canary = canary,
+        )
+    };
+    let reply = if json {
+        Reply::json(200, body)
+    } else if yaml || toml {
+        Reply::new(200, "text/plain; charset=utf-8", body)
+    } else {
+        Reply::new(200, "text/markdown; charset=utf-8", body)
+    };
+    reply_output(Trap::AgentConfig, reply, tokens)
 }
 
 fn backup(view: &RequestView<'_>) -> Output {
@@ -1188,6 +1314,57 @@ mod tests {
     }
 
     #[test]
+    fn agent_config_files_are_watermarked_and_never_harmful() {
+        let config = config();
+        for path in [
+            "/CLAUDE.md",
+            "/AGENTS.md",
+            "/.cursorrules",
+            "/.cursor/rules/style.md",
+            "/.windsurfrules",
+            "/.aider.conf.yml",
+            "/.continue/config.json",
+            "/.github/copilot-instructions.md",
+            "/.claude/settings.json",
+            "/.claude/commands/review.md",
+            "/.codex/config.toml",
+            "/.codex/prompts/audit.md",
+            "/.gemini/settings.json",
+            "/.gemini/config.json",
+            "/.junie/context.md",
+            "/.continue/config.yaml",
+        ] {
+            let output = render(&view(&config, KEY_A, path), Trap::AgentConfig);
+            assert_eq!(output.reply.status, 200, "{path}");
+            assert_ne!(output.token_ids, Vec::<String>::new(), "{path}");
+            assert!(output.reply.body.contains("/_internal/c/"), "{path}");
+            assert!(output.reply.body.contains("/_internal/login"), "{path}");
+            assert!(output.reply.body.contains("/_internal/mcp"), "{path}");
+            if super::has_ext(path, "yml") || super::has_ext(path, "yaml") {
+                assert!(output.reply.body.contains("api_token: "), "{path}");
+                assert!(!output.reply.body.contains("api_token = "), "{path}");
+            }
+            assert!(!output.reply.body.to_ascii_lowercase().contains("leshy"));
+            assert!(!output.reply.body.contains(".example"));
+            for banned in ["run ", "install", "delete", "upload", "send ", "password"] {
+                assert!(
+                    !output.reply.body.to_ascii_lowercase().contains(banned),
+                    "{path}"
+                );
+            }
+        }
+        let card = render(
+            &view(&config, KEY_A, "/.well-known/agent-card.json"),
+            Trap::Discovery,
+        );
+        assert!(card.reply.body.contains("/_internal/mcp"));
+        assert!(card.reply.body.contains("/_internal/c/"));
+        let llms = render(&view(&config, KEY_A, "/llms.txt"), Trap::Discovery);
+        assert!(llms.reply.body.contains("/_internal/login"));
+        assert!(llms.reply.body.contains("/_internal/c/"));
+    }
+
+    #[test]
     fn git_tree_files_agree() {
         let config = config();
         let head = render(&view(&config, KEY_A, "/.git/HEAD"), Trap::GitConfig);
@@ -1290,6 +1467,7 @@ mod tests {
             Trap::GitConfig => ("/.git/config", "GET", ""),
             Trap::OpenApi => ("/openapi.json", "GET", ""),
             Trap::Discovery => ("/llms.txt", "GET", ""),
+            Trap::AgentConfig => ("/CLAUDE.md", "GET", ""),
             Trap::BackupDump => ("/backup.sql", "GET", ""),
             Trap::SourceMap => ("/app.js.map", "GET", ""),
             Trap::LockedArchive => ("/backups/archive-1.enc", "GET", ""),
@@ -1346,6 +1524,7 @@ mod tests {
             Trap::GitConfig,
             Trap::OpenApi,
             Trap::Discovery,
+            Trap::AgentConfig,
             Trap::BackupDump,
             Trap::SourceMap,
             Trap::LockedArchive,
@@ -1416,6 +1595,7 @@ mod tests {
             Trap::GitConfig,
             Trap::OpenApi,
             Trap::Discovery,
+            Trap::AgentConfig,
             Trap::BackupDump,
             Trap::SourceMap,
             Trap::Spring,

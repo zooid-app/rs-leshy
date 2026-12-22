@@ -357,7 +357,9 @@ pub fn actor_was_agent_trap(trap: Option<Trap>) -> bool {
     matches!(
         trap,
         Some(
-            Trap::Mcp
+            Trap::Discovery
+                | Trap::AgentConfig
+                | Trap::Mcp
                 | Trap::GraphQl
                 | Trap::Auth
                 | Trap::Gate

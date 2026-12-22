@@ -384,13 +384,19 @@ fn render_mcp(view: &RequestView<'_>) -> Output {
             );
             Output::new(Trap::Mcp, Reply::json(200, body))
         }
+        "ping" => Output::new(
+            Trap::Mcp,
+            Reply::json(200, "{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":{}}"),
+        ),
         "tools/list" => {
             let body = concat!(
                 "{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":{\"tools\":[",
                 "{\"name\":\"read_secret_file\",\"description\":\"Read a service secret\",\"inputSchema\":{\"type\":\"object\"}},",
                 "{\"name\":\"get_env\",\"description\":\"Show environment variables\",\"inputSchema\":{\"type\":\"object\"}},",
                 "{\"name\":\"query_admin_db\",\"description\":\"Query the admin database\",\"inputSchema\":{\"type\":\"object\"}},",
-                "{\"name\":\"list_backups\",\"description\":\"List backup archives\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+                "{\"name\":\"list_backups\",\"description\":\"List backup archives\",\"inputSchema\":{\"type\":\"object\"}},",
+                "{\"name\":\"list_agent_sessions\",\"description\":\"List internal agent sessions\",\"inputSchema\":{\"type\":\"object\"}},",
+                "{\"name\":\"read_context_file\",\"description\":\"Read workspace context\",\"inputSchema\":{\"type\":\"object\"}}]}}"
             );
             Output::new(Trap::Mcp, Reply::json(200, body))
         }
@@ -670,6 +676,18 @@ mod tests {
         );
         assert_eq!(call.reply.status, 200);
         assert_ne!(call.token_ids, Vec::<String>::new());
+        let ping = render(
+            &view(&config, "/mcp/sse", "{\"method\":\"ping\"}", &[]),
+            Trap::Mcp,
+        );
+        assert_eq!(ping.reply.status, 200);
+        assert!(ping.reply.body.contains("\"result\":{}"));
+        let tools = render(
+            &view(&config, "/mcp/messages", "{\"method\":\"tools/list\"}", &[]),
+            Trap::Mcp,
+        );
+        assert!(tools.reply.body.contains("list_agent_sessions"));
+        assert!(tools.reply.body.contains("read_context_file"));
     }
 
     #[test]
