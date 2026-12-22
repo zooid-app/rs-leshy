@@ -2,38 +2,36 @@
 
 ## Real-page benchmark
 
-Measured on the shared 4-vCPU Linux workspace with `target/release/leshy` and `make bench` (`scripts/bench.sh` and `scripts/bench.py`). The benchmark starts `examples/bench_upstream.rs` as a local HTTP/1.1 origin and sends browser-shaped keep-alive requests with TCP_NODELAY. It runs a sequential latency pass and 16-connection load passes for a 2 KB HTML page and a 64 KB HTML page, plus a pass with optional real-page switches enabled, a route-table instance with 1,002 configured patterns, and a safe-default `/.env` upstream 404 pass. The numbers below are medians of three runs; absolute values vary with load on the shared machine.
+Measured on the shared 4-vCPU Linux workspace with `target/release/leshy` and `make bench` (`scripts/bench.sh` and `scripts/bench.py`). The benchmark starts `examples/bench_upstream.rs` as a local HTTP/1.1 origin and sends browser-shaped keep-alive requests with TCP_NODELAY. It runs a sequential latency pass and 16-connection load passes for a 2 KB HTML page and a 64 KB HTML page, plus a pass with optional real-page switches enabled, a route-table instance with 1,002 configured patterns, and a safe-default `/.env` upstream 404 pass. The numbers below are from the latest benchmark run; absolute values vary with load on the shared machine.
 
 | Metric | Direct to app | Through leshy | Effect |
 | --- | --- | --- | --- |
-| Sequential `GET /index.html` (2 KB), p50 | 0.071 ms | 0.179 ms | +0.110 ms |
-| Sequential `GET /index.html` (2 KB), p95 | 0.091 ms | 0.265 ms | +0.173 ms |
-| 16 connections, 2 KB page throughput | 22,207 rps | 17,188 rps | 77.3% of direct |
-| 16 connections, 2 KB page latency | p95 1.552 ms, p99 2.107 ms | p95 1.901 ms, p99 2.649 ms | 87 µs leshy CPU per request |
-| 16 connections, 2 KB page with optional switches on | 22,207 rps | 17,802 rps | 78.2% of direct throughput; 86 µs CPU per request |
-| 16 connections, 64 KB page throughput | 715.22 MB/s | 572.88 MB/s | 80.1% of direct |
-| 16 connections, 64 KB page latency | p95 2.723 ms, p99 3.529 ms | p95 3.547 ms, p99 4.785 ms | 135 µs leshy CPU per page |
-| 16 connections, 2 KB page with 1,000 extra route patterns | 22,207 rps | 14,524 rps | 65.4% of direct; p95 2.326 ms, p99 3.182 ms; 129 µs CPU per request |
-| Sequential fronting with the route table loaded | 0.050 ms p50 | 0.203 ms p50 | +0.151 ms added p50; +0.200 ms added p95 |
-| 16 connections, safe-default `GET /.env` 404 | 23,191 rps | 16,626 rps | 71.7% of direct; p95 1.940 ms, p99 2.624 ms; 111 µs CPU per request |
-| Sequential safe-default `GET /.env` 404 | 0.053 ms p50 | 0.210 ms p50 | +0.151 ms added p50; +0.251 ms added p95 |
+| Sequential `GET /index.html` (2 KB), p50 | 0.073 ms | 0.150 ms | +0.077 ms |
+| Sequential `GET /index.html` (2 KB), p95 | 0.090 ms | 0.251 ms | +0.161 ms |
+| 16 connections, 2 KB page throughput | 22,742 rps | 17,905 rps | 78.7% of direct |
+| 16 connections, 2 KB page latency | p95 1.518 ms, p99 2.016 ms | p95 1.871 ms, p99 2.724 ms | 89.1 µs leshy CPU per request |
+| 16 connections, 2 KB page with optional switches on | 22,742 rps | 17,396 rps | 76.5% of direct throughput; 90.6 µs CPU per request |
+| 16 connections, 64 KB page throughput | 734.56 MB/s | 596.94 MB/s | 81.3% of direct |
+| 16 connections, 64 KB page latency | p95 2.647 ms, p99 3.433 ms | p95 3.470 ms, p99 4.652 ms | 133.4 µs leshy CPU per page |
+| 16 connections, 2 KB page with 1,000 extra route patterns | 22,742 rps | 14,639 rps | 64.4% of direct; p95 2.334 ms, p99 3.277 ms; 132.2 µs CPU per request |
+| Sequential fronting with the route table loaded | 0.046 ms p50 | 0.202 ms p50 | +0.156 ms added p50; +0.259 ms added p95 |
+| 16 connections, safe-default `GET /.env` 404 | 23,035 rps | 16,095 rps | 69.9% of direct; p95 2.011 ms, p99 2.805 ms; 115.9 µs CPU per request |
+| Sequential safe-default `GET /.env` 404 | 0.043 ms p50 | 0.220 ms p50 | +0.177 ms added p50; +0.219 ms added p95 |
 
-Added latency figures are medians of per-run differences, so they may differ by rounding from the difference of the displayed per-column medians.
-
-The optional-switches pass sets `LESHY_BREADCRUMBS=true`, `LESHY_INJECT_LINKS=true`, `LESHY_TARPIT_MS=250`, `LESHY_DISRUPTION=true` and `LESHY_SHADOW_WRITES=true` while sending ordinary browser requests. The real route is still forwarded without artificial delay; tarpit and decoy work apply only to trap or flagged paths. The route-table pass sets `LESHY_APP_PATHS` to `/index.html`, `/large` and 1,000 `/assets/module-<n>/asset.js` patterns, then requests `/assets/module-999/asset.js` so route matching scans the full 1,000-pattern `/assets` bucket. The safe-default pass requests `/.env`, verifies the 404 response carries the honeypot `Link` header and preserves the upstream 404 body, and confirms that no fake file is served.
+Added latency figures are the run's direct-through differences. The optional-switches pass sets `LESHY_BREADCRUMBS=true`, `LESHY_INJECT_LINKS=true`, `LESHY_TARPIT_MS=250`, `LESHY_DISRUPTION=true` and `LESHY_SHADOW_WRITES=true` while sending ordinary browser requests. The real route is still forwarded without artificial delay; tarpit and decoy work apply only to trap or flagged paths. The route-table pass sets `LESHY_APP_PATHS` to `/index.html`, `/large` and 1,000 `/assets/module-<n>/asset.js` patterns, then requests `/assets/module-999/asset.js` so route matching scans the full 1,000-pattern `/assets` bucket. The safe-default pass requests `/.env`, verifies the 404 response carries the honeypot `Link` header and preserves the upstream 404 body, and confirms that no fake file is served.
 
 Resources:
 
 | Metric | Value |
 | --- | --- |
-| GNU release binary, stripped | 1,752,848 bytes (1.75 MB) |
-| Static PIE musl release binary, stripped | 1,885,064 bytes (1.88 MB) |
-| RSS at startup | 1,388 KB (1.4 MB) |
-| Route-table RSS at startup (1,002 patterns) | 3,664 KB (3.6 MB) |
-| Route-table peak RSS during load | 6,120 KB (6.0 MB) |
-| RSS steady state after 16-connection load | about 6.9 MB |
-| Peak RSS during benchmark | 9,004 KB (8.8 MB) |
-| RSS growth on a second 1.5 second load | 0 KB median (264 KB in one run) |
+| GNU release binary, stripped | 1,769,960 bytes (1.77 MB) |
+| Static PIE musl release binary, stripped (previous measurement, not rerun here) | 1,885,064 bytes (1.88 MB) |
+| RSS at startup | 1,384 KB (1.4 MB) |
+| Route-table RSS at startup (1,002 patterns) | 3,740 KB (3.7 MB) |
+| Route-table peak RSS during load | 6,144 KB (6.0 MB) |
+| RSS steady state after 16-connection load | about 7.8 MB |
+| Peak RSS during benchmark | 9,628 KB (9.4 MB) |
+| RSS growth on a second 1.5 second load | 264 KB |
 | Worker threads | 5 (main plus 4 Tokio workers) |
 
 The scratch image contains the statically linked musl binary alone and runs with a non-root numeric user `65534:65534`; it has no shell, package manager or CA bundle.
