@@ -149,20 +149,18 @@ Requests carrying `Accept: text/markdown` or AI/MCP protocol headers such as `MC
 
 Real pages are forwarded unchanged and are not tarpitted: `LESHY_TARPIT_MS` only delays maze responses. `make bench` builds the release binary and a small Rust test origin (`examples/bench_upstream.rs`), then sends browser-shaped HTTP/1.1 keep-alive requests over 16 persistent connections to a 2 KB HTML page and a 64 KB HTML page. It also measures a route-table instance with 1,000 extra patterns, a safe-default `/.env` 404 pass, a sequential latency pass, and a pass with the optional real-page switches enabled; it reads CPU time and RSS from `/proc`, prints JSON, and fails if a budget in `scripts/bench.py` regresses.
 
-The results below are medians of three runs on the shared 4-vCPU Linux workspace, so absolute values vary with machine load.
+The results below are the latest benchmark run on the shared 4-vCPU Linux workspace, so absolute values vary with machine load.
 
 | Workload | Direct to app | Through leshy | Effect |
 | --- | --- | --- | --- |
-| Sequential `GET /index.html` (2 KB) | p50 0.071 ms, p95 0.091 ms | p50 0.179 ms, p95 0.265 ms | +0.110 ms added p50, +0.173 ms added p95 |
-| 16 connections, 2 KB page | 22,207 rps, p95 1.552 ms, p99 2.107 ms | 17,188 rps, p95 1.901 ms, p99 2.649 ms | 77.3% of direct throughput; 87 µs leshy CPU per request |
-| 16 connections, 2 KB page, optional switches on | 22,207 rps | 17,802 rps | 78.2% of direct throughput; 86 µs CPU per request |
-| 16 connections, 64 KB page | 715.22 MB/s, p95 2.723 ms, p99 3.529 ms | 572.88 MB/s, p95 3.547 ms, p99 4.785 ms | 80.1% of direct throughput; 135 µs leshy CPU per 64 KB page |
-| 16 connections, 2 KB page, 1,000 extra route patterns | 22,207 rps | 14,524 rps, p95 2.326 ms, p99 3.182 ms | 65.4% of direct throughput; 129 µs CPU per request; +0.151 ms sequential p50 |
-| 16 connections, safe-default `GET /.env` 404 | 23,191 rps | 16,626 rps, p95 1.940 ms, p99 2.624 ms | 71.7% of direct throughput; 111 µs CPU per request; +0.151 ms sequential p50 |
+| Sequential `GET /index.html` (2 KB) | p50 0.073 ms, p95 0.090 ms | p50 0.150 ms, p95 0.251 ms | +0.077 ms added p50, +0.161 ms added p95 |
+| 16 connections, 2 KB page | 22,742 rps, p95 1.518 ms, p99 2.016 ms | 17,905 rps, p95 1.871 ms, p99 2.724 ms | 78.7% of direct throughput; 89.1 µs leshy CPU per request |
+| 16 connections, 2 KB page, optional switches on | 22,742 rps | 17,396 rps | 76.5% of direct throughput; 90.6 µs CPU per request |
+| 16 connections, 64 KB page | 734.56 MB/s, p95 2.647 ms, p99 3.433 ms | 596.94 MB/s, p95 3.470 ms, p99 4.652 ms | 81.3% of direct throughput; 133.4 µs leshy CPU per 64 KB page |
+| 16 connections, 2 KB page, 1,000 extra route patterns | 22,742 rps | 14,639 rps, p95 2.334 ms, p99 3.277 ms | 64.4% of direct throughput; 132.2 µs CPU per request; +0.156 ms sequential p50 |
+| 16 connections, safe-default `GET /.env` 404 | 23,035 rps | 16,095 rps, p95 2.011 ms, p99 2.805 ms | 69.9% of direct throughput; 115.9 µs CPU per request; +0.177 ms sequential p50 |
 
-Added latency figures are medians of per-run differences, so they may differ by rounding from the difference of the displayed per-column medians.
-
-The optional-switches pass enables `LESHY_BREADCRUMBS`, `LESHY_INJECT_LINKS`, `LESHY_TARPIT_MS=250`, `LESHY_DISRUPTION` and `LESHY_SHADOW_WRITES` for an ordinary browser request; it does not add an artificial delay to the real route. The route-table pass starts with 1,002 configured patterns and requests `/assets/module-999/asset.js` through the 1,000-pattern `/assets` bucket, so route-table lookup is exercised on every request. The safe-default pass proxies an upstream 404 for `/.env`, checks that the response carries the honeypot `Link` header and the original 404 body, and verifies that no fake file is served. Resource use was 1.4 MB RSS at startup, 3.6 MB startup RSS with the route table loaded, about 6.9 MB steady RSS after the 16-connection runs, 8.8 MB peak RSS, and 0 KB median RSS growth on a second 1.5 second load. The stripped GNU release binary is 1,752,848 bytes and the static musl build is 1,885,064 bytes.
+Added latency figures are the run's direct-through differences. The optional-switches pass enables `LESHY_BREADCRUMBS`, `LESHY_INJECT_LINKS`, `LESHY_TARPIT_MS=250`, `LESHY_DISRUPTION` and `LESHY_SHADOW_WRITES` for an ordinary browser request; it does not add an artificial delay to the real route. The route-table pass starts with 1,002 configured patterns and requests `/assets/module-999/asset.js` through the 1,000-pattern `/assets` bucket, so route-table lookup is exercised on every request. The safe-default pass proxies an upstream 404 for `/.env`, checks that the response carries the honeypot `Link` header and the original 404 body, and verifies that no fake file is served. The latest run measured 1.4 MB startup RSS, 3.7 MB startup RSS with the route table loaded, about 7.8 MB steady RSS after the 16-connection runs, 9.4 MB peak RSS, 264 KB repeat RSS growth, and a 1,769,960 byte stripped GNU release binary; all benchmark budgets passed.
 
 Reproduce the benchmark with `make bench` (or `./scripts/bench.sh`); `./scripts/measure.sh` remains the smaller single-connection check. Full methodology and budget notes are in [`docs/measurements.md`](docs/measurements.md).
 
@@ -170,13 +168,14 @@ Reproduce the benchmark with `make bench` (or `./scripts/bench.sh`); `./scripts/
 
 ```sh
 make gates
+make scenarios
 make bench
 ./scripts/verify.sh
 python3 scripts/agent-run.py
 ./scripts/measure.sh
 ```
 
-`scripts/verify.sh` runs the release binary between a local upstream and curl for each strategy on and off, including configured route ownership, a private OpenAPI source on a separate port, dynamic 404/200/404 behavior and upstream-first traps. Rules for people and agents are in [`AGENTS.md`](AGENTS.md).
+`make scenarios` builds the release binary and runs 370 individually named deterministic scenarios against local upstream fixtures and intentionally broken leshy instances, with `python3 scripts/scenarios.py --list` printing the catalog. `scripts/verify.sh` runs the release binary between a local upstream and curl for each strategy on and off, including configured route ownership, a private OpenAPI source on a separate port, dynamic 404/200/404 behavior and upstream-first traps. Rules for people and agents are in [`AGENTS.md`](AGENTS.md).
 
 ## Inspired by
 

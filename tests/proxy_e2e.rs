@@ -128,6 +128,19 @@ async fn upstream_handler(
     if path == "/html" {
         return Ok(html_response());
     }
+    if path == "/form-cookie" {
+        let mut response = Response::new(full_body("form"));
+        response.headers_mut().insert(
+            "set-cookie",
+            HeaderValue::from_static("session_proof=realapp"),
+        );
+        return Ok(response);
+    }
+    if path == "/form-error" {
+        let mut response = Response::new(full_body("error"));
+        *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+        return Ok(response);
+    }
     if path == "/nominated-response" {
         let mut response = Response::new(full_body("ok"));
         response
@@ -1277,6 +1290,31 @@ async fn response_actions_forms_shadow_writes_sequences_and_confusion() {
         "{stdout}"
     );
     assert!(stdout.contains("\"event\":\"shadow_write\""), "{stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn form_proof_cookie_does_not_collide_or_attach_to_errors() {
+    let (upstream, _state) = start_upstream().await;
+    let leshy = Leshy::start(
+        upstream,
+        None,
+        &[("LESHY_FORM_ROUTES", "/form-cookie,/form-error")],
+    )
+    .await;
+    let addr = leshy.addr;
+
+    let existing = request(addr, "GET", "/form-cookie", &[]).await;
+    assert_eq!(existing.status, 200);
+    let headers = existing.headers.to_ascii_lowercase();
+    assert_eq!(headers.matches("set-cookie: session_proof=").count(), 1);
+    assert!(headers.contains("set-cookie: session_proof=realapp"));
+
+    let error = request(addr, "GET", "/form-error", &[]).await;
+    assert_eq!(error.status, 500);
+    assert!(!error.headers.to_ascii_lowercase().contains("set-cookie"));
+
+    let (status, _stdout, stderr) = leshy.stop().await;
+    assert!(status.is_some_and(|status| status.success()), "{stderr}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

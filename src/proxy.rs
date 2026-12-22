@@ -13,7 +13,9 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
-use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
+use http::{
+    HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, Version,
+};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper::server::conn::http1;
@@ -493,7 +495,27 @@ impl HttpBody for PrefixedBody {
     }
 
     fn size_hint(&self) -> SizeHint {
-        SizeHint::default()
+        let prefix = u64::try_from(self.prefix.len()).unwrap_or(u64::MAX);
+        let overflow = u64::try_from(self.overflow.len()).unwrap_or(u64::MAX);
+        let inner = self
+            .inner
+            .as_ref()
+            .map_or_else(|| SizeHint::with_exact(0), TimedBody::size_hint);
+        if let Some(exact) = inner.exact() {
+            return SizeHint::with_exact(prefix.saturating_add(overflow).saturating_add(exact));
+        }
+        let lower = prefix
+            .saturating_add(overflow)
+            .saturating_add(inner.lower());
+        let mut hint = SizeHint::default();
+        hint.set_lower(lower);
+        if let Some(upper) = inner
+            .upper()
+            .and_then(|upper| prefix.checked_add(overflow)?.checked_add(upper))
+        {
+            hint.set_upper(upper);
+        }
+        hint
     }
 }
 
@@ -729,6 +751,7 @@ fn is_hop_by_hop(name: &HeaderName) -> bool {
             | "proxy-authenticate"
             | "proxy-authorization"
             | "proxy-connection"
+            | "http2-settings"
             | "te"
             | "trailer"
             | "transfer-encoding"
@@ -743,6 +766,7 @@ fn remove_hop_by_hop(headers: &mut HeaderMap, nominated: &[HeaderName]) {
         "proxy-authenticate",
         "proxy-authorization",
         "proxy-connection",
+        "http2-settings",
         "te",
         "trailer",
         "transfer-encoding",
@@ -796,24 +820,9 @@ fn sanitize_request_headers(
     headers
 }
 
-fn clean_request_headers(
-    headers: &HeaderMap,
-    websocket: bool,
-    peer: IpAddr,
-    host: Option<&str>,
-) -> HeaderMap {
-    sanitize_request_headers(headers.clone(), websocket, peer, host)
-}
-
 fn sanitize_response_headers(headers: &mut HeaderMap) {
     let nominated = connection_tokens(headers);
     remove_hop_by_hop(headers, &nominated);
-}
-
-fn clean_response_headers(headers: &HeaderMap) -> HeaderMap {
-    let mut out = headers.clone();
-    sanitize_response_headers(&mut out);
-    out
 }
 
 fn upstream_uri(authority: &str, path_and_query: &str) -> Option<Uri> {
@@ -879,7 +888,6 @@ struct FlowState {
     body_overflow: Option<Bytes>,
     replay_ids: Vec<String>,
     decision: Decision,
-    path_listed_protected: bool,
 }
 
 impl FlowState {
@@ -900,7 +908,6 @@ impl FlowState {
                 decoy_on_not_found: None,
                 breadcrumbs: false,
             },
-            path_listed_protected: false,
         }
     }
 }
@@ -1044,21 +1051,24 @@ fn check_form_proof(
     state: &mut FlowState,
     now: Instant,
 ) {
-    if state.path_listed_protected && verdict::is_unsafe_method(meta.method.as_str()) {
-        let expected =
-            secret::sign(&runtime.key, "form-proof", meta.client_str()).unwrap_or_default();
-        let has_proof = check_cookie(headers, "session_proof", &expected);
-        if !has_proof {
-            state.signals.push("form_proof_missing");
-            let event = Event::new(EventKind::FormProofMissing)
-                .http(meta.method.as_str(), &meta.path, None, meta.user_agent())
-                .client(meta.client_str())
-                .signal("form_proof_missing")
-                .actor(meta.actor)
-                .confidence(60);
-            telemetry::emit(&event);
-            let _ = flag_client(runtime, meta, state, now);
-        }
+    if runtime.config.protected_writes.is_empty()
+        || !verdict::path_matches(&runtime.config.protected_writes, &meta.path)
+        || !verdict::is_unsafe_method(meta.method.as_str())
+    {
+        return;
+    }
+    let expected = secret::sign(&runtime.key, "form-proof", meta.client_str()).unwrap_or_default();
+    let has_proof = check_cookie(headers, "session_proof", &expected);
+    if !has_proof {
+        state.signals.push("form_proof_missing");
+        let event = Event::new(EventKind::FormProofMissing)
+            .http(meta.method.as_str(), &meta.path, None, meta.user_agent())
+            .client(meta.client_str())
+            .signal("form_proof_missing")
+            .actor(meta.actor)
+            .confidence(60);
+        telemetry::emit(&event);
+        let _ = flag_client(runtime, meta, state, now);
     }
 }
 
@@ -1159,9 +1169,9 @@ async fn prepare_flow(
             };
     }
     if !base.allowed {
-        state.path_listed_protected =
-            verdict::path_matches(&runtime.config.protected_writes, &base.meta.path);
-        check_form_proof(runtime, &base.meta, original_headers, &mut state, now);
+        if !runtime.config.protected_writes.is_empty() {
+            check_form_proof(runtime, &base.meta, original_headers, &mut state, now);
+        }
         check_sequences(runtime, &base.meta, now);
         check_fingerprint(runtime, &base.meta, original_headers, now);
         if base.decoy_host {
@@ -1200,6 +1210,19 @@ struct Base {
     flagged: bool,
 }
 
+fn request_headers_valid(req: &Request<Incoming>) -> bool {
+    let host_count = req.headers().get_all("host").iter().count();
+    if host_count > 1 {
+        return false;
+    }
+    if req.version() == Version::HTTP_11 && host_count == 0 && req.uri().authority().is_none() {
+        return false;
+    }
+    let lengths = req.headers().get_all("content-length").iter().count();
+    let has_encoding = req.headers().contains_key("transfer-encoding");
+    !(lengths > 1 || (lengths > 0 && has_encoding))
+}
+
 async fn handle(
     runtime: Arc<Runtime>,
     peer: SocketAddr,
@@ -1208,6 +1231,9 @@ async fn handle(
 ) -> Response<ProxyBody> {
     if req.method() == Method::CONNECT {
         return reply_response(Reply::text(405, "method not allowed\n"));
+    }
+    if !request_headers_valid(&req) {
+        return reply_response(Reply::text(400, "Bad Request\n"));
     }
     let now = Instant::now();
     let seq = runtime.next_seq();
@@ -1669,7 +1695,7 @@ async fn forward_shadow(
         .actor(meta.actor)
         .confidence(90);
     telemetry::emit(&event);
-    let headers = clean_request_headers(original, false, conn.peer, meta.host());
+    let headers = sanitize_request_headers(original.clone(), false, conn.peer, meta.host());
     let path_and_query = conn.uri.path_and_query().map_or("/", |pq| pq.as_str());
     let Some(uri) = upstream_uri(&shadow, path_and_query) else {
         return bad_gateway();
@@ -1901,7 +1927,7 @@ async fn finish_forward(
     if state.decision.breadcrumbs {
         add_breadcrumb(&runtime.config, &mut headers);
     }
-    add_form_proof_cookie(runtime, conn, meta, &mut headers);
+    add_form_proof_cookie(runtime, conn, meta, status, &mut headers);
     let inject_links = runtime.config.switches.inject_links
         && runtime.config.mode != Mode::Report
         && (state.flagged || !state.signals.is_empty());
@@ -1934,15 +1960,29 @@ async fn finish_forward(
     response
 }
 
+fn response_sets_cookie(headers: &HeaderMap, name: &str) -> bool {
+    headers.get_all("set-cookie").iter().any(|value| {
+        value.to_str().is_ok_and(|text| {
+            text.split(';').next().is_some_and(|pair| {
+                pair.split_once('=')
+                    .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+            })
+        })
+    })
+}
+
 fn add_form_proof_cookie(
     runtime: &Runtime,
     conn: &ConnectionParams,
     meta: &RequestMeta,
+    status: StatusCode,
     headers: &mut HeaderMap,
 ) {
     if runtime.config.mode == Mode::Report
         || !matches!(conn.method, Method::GET | Method::HEAD)
         || !verdict::path_matches(&runtime.config.form_routes, &meta.path)
+        || !(status.is_success() || status.is_redirection())
+        || response_sets_cookie(headers, "session_proof")
     {
         return;
     }
@@ -2144,7 +2184,7 @@ async fn forward_websocket(
         _ => runtime.config.upstream.clone(),
     };
     let path_and_query = conn.uri.path_and_query().map_or("/", |pq| pq.as_str());
-    let Some(uri) = upstream_uri(&authority, path_and_query) else {
+    let Some(uri) = path_and_query.parse::<Uri>().ok() else {
         return reply_response(Reply::text(400, "bad request\n"));
     };
     let headers = sanitize_request_headers(original, true, conn.peer, meta.host());
@@ -2197,7 +2237,8 @@ async fn forward_websocket(
         return response;
     }
     let (parts, body) = upstream_response.into_parts();
-    let mut headers = clean_response_headers(&parts.headers);
+    let mut headers = parts.headers;
+    sanitize_response_headers(&mut headers);
     if headers.contains_key("upgrade") {
         headers.remove("upgrade");
     }
@@ -2371,7 +2412,7 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
-    use super::{TimedBody, clean_request_headers, client_addr, is_websocket_upgrade};
+    use super::{TimedBody, client_addr, is_websocket_upgrade, sanitize_request_headers};
     use http::{HeaderMap, HeaderName, HeaderValue};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -2429,10 +2470,11 @@ mod tests {
             ("keep-alive", "timeout=5"),
             ("x-forwarded-proto", "https"),
             ("x-forwarded-host", "old.local"),
+            ("http2-settings", "settings"),
             ("x-keep", "yes"),
         ]);
-        let cleaned = clean_request_headers(
-            &original,
+        let cleaned = sanitize_request_headers(
+            original,
             false,
             IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
             Some("app.local"),
@@ -2440,6 +2482,7 @@ mod tests {
         assert!(cleaned.get("x-secret").is_none());
         assert!(cleaned.get("keep-alive").is_none());
         assert!(cleaned.get("connection").is_none());
+        assert!(cleaned.get("http2-settings").is_none());
         assert_eq!(cleaned.get("x-keep").unwrap(), "yes");
         assert_eq!(cleaned.get("host").unwrap(), "app.local");
         assert_eq!(cleaned.get("x-forwarded-proto").unwrap(), "http");
@@ -2457,6 +2500,19 @@ mod tests {
             ("connection", "Upgrade"),
             ("upgrade", "h2c")
         ])));
+    }
+
+    #[test]
+    fn prefixed_body_reports_exact_size() {
+        use bytes::Bytes;
+        use hyper::body::Body as _;
+        let body = super::prefixed_body(
+            Bytes::from_static(b"abc"),
+            Bytes::from_static(b"def"),
+            None,
+            std::time::Duration::from_secs(1),
+        );
+        assert_eq!(body.size_hint().exact(), Some(6));
     }
 
     #[test]

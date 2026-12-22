@@ -146,7 +146,7 @@ pub fn can_flag(config: &Config, client_ip: IpAddr, sec_fetch_site: Option<&str>
     if config.mode == Mode::Report {
         return false;
     }
-    if config.trusted_proxy_hops == 0 && is_private_or_loopback(client_ip) {
+    if is_private_or_loopback(client_ip) {
         return false;
     }
     if let Some(site) = sec_fetch_site
@@ -567,11 +567,12 @@ mod tests {
             None
         ));
         let behind_proxy = config(&[("LESHY_TRUSTED_PROXY_HOPS", "1")]);
-        assert!(super::can_flag(
+        assert!(!super::can_flag(
             &behind_proxy,
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             None
         ));
+        assert!(super::can_flag(&behind_proxy, public_ip(), None));
     }
 
     #[test]
