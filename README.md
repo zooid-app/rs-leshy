@@ -16,15 +16,16 @@ LESHY_UPSTREAM=http://127.0.0.1:3000 leshy
 
 WebSockets pass through when your app accepts the upgrade. Only the handshake is checked, not the messages.
 
-![leshy demo: an attacking agent sees fake secrets and shadowed writes while the origin log only shows the real /contact request](docs/demo/leshy-demo.gif)
+![leshy demo: an attacking agent sees fake secrets and shadowed writes while the origin log shows the real /contact request](docs/demo/leshy-demo.gif)
 
-The [demo recording](docs/demo/README.md) shows the release binary between a real upstream and an attacker: decoys, hook endpoints and write shadowing answer the attacker while the upstream access log records only the real request.
+The [demo recording](docs/demo/README.md) shows the release binary between a real upstream and an attacker: decoys, hook endpoints and write shadowing answer the attacker while shadowed writes never reach the app.
 
 ## Principles
 
 - One binary. No database, no third party, no dashboard, no admin API.
-- No attack surface we can avoid: no TLS, no rule language, no reading bodies sent to your app, no outbound calls except to your app (and an optional shadow upstream), no `unsafe` in our code, a short dependency allowlist.
-- Real users first: by default a decoy only replaces your app's 404. Tarpit, hidden links, write shadowing and isolation are opt in; disruption only touches flagged agents and can be turned off.
+- No attack surface we can avoid: no TLS, no rule language, no `unsafe` in our code, a short dependency allowlist. Outbound calls go only to your app, an optional shadow upstream and an optional operator-configured OpenAPI URL; bodies are read only for a bounded trap prefix on candidate trap paths.
+- Real users first: candidate trap paths are forwarded to your app first, and a decoy only replaces an eligible 404. Tarpit, hidden links, write shadowing and isolation are opt in; disruption only touches flagged agents and can be turned off.
+- Route ownership resolves the 404 ambiguity: paths from `LESHY_APP_PATHS` or a privately fetched OpenAPI document keep their exact upstream response, including 404s, and unmatched paths are checked upstream on every request.
 - Stateless watermarked secrets: a replayed fake credential proves intrusion and names the first recipient by joining two log lines, with no database.
 
 The full strategy map is in [`strategies.md`](openspec/changes/archive/2026-12-22-bootstrap-leshy/strategies.md) and the menu of traps is in the [playbook](openspec/changes/archive/2026-12-22-bootstrap-leshy/playbook.md).
@@ -62,9 +63,12 @@ Unknown `LESHY_*` variables, invalid values and a missing upstream stop startup 
 | `LESHY_LISTEN` | `0.0.0.0:8080` | public listen address |
 | `LESHY_METRICS_LISTEN` | off | separate address for `/metrics` and `/healthz` |
 | `LESHY_MODE` | `decoy` | `report` (log only), `decoy`, or `block` (also 403 flagged clients until the flag expires) |
-| `LESHY_DECOY_WHEN` | `not-found` | `not-found` (only replace upstream 404) or `always` |
+| `LESHY_DECOY_WHEN` | `not-found` | `not-found` traps eligible upstream 404s; `always` also treats any upstream 404 for a path outside the route table as a trap, but never skips the upstream check or shadows a non-404 |
 | `LESHY_DISABLED_TRAPS` | none | comma separated trap ids to disable: `dotenv`, `cloud-config`, `infrastructure`, `git-config`, `openapi`, `discovery`, `backup-dump`, `source-map`, `locked-archive`, `captcha`, `spring`, `wordpress`, `php`, `python`, `rails`, `go`, `internal-api`, `fake-errors`, `fallback`, `maze`, `auth`, `gate`, `graphql`, `mcp`, `cloud-api`, `slowdown`, `hook-admin`, `hook-registry`, `hook-git`, `hook-cloud`, `hook-cluster`, `hook-token`, `canary`, `robots` |
-| `LESHY_PREFIX` | `/_internal` | reserved path prefix for the maze and hook endpoints; never shadowed by the app |
+| `LESHY_PREFIX` | `/_internal` | reserved prefix for maze and hook endpoints; candidate trap paths are still forwarded first and an app response that is not 404 wins |
+| `LESHY_APP_PATHS` | none | comma separated upstream-owned patterns: exact paths, `/api/users/{id}` single-segment templates and trailing `/*` prefixes; setting any pattern makes the route table authoritative |
+| `LESHY_OPENAPI_URL` | off | absolute `http://` URL fetched directly by leshy for route discovery, preferably on a separate internal host or port; only top-level `paths` keys are used and the document is never exposed or proxied |
+| `LESHY_OPENAPI_REFRESH_SECS` | `60` | refresh interval for `LESHY_OPENAPI_URL`, in seconds |
 | `LESHY_PUBLIC_URL` | none | origin used when decoys print links back through leshy, e.g. `https://app.example.com` |
 | `LESHY_DECOY_HOSTS` | none | extra `Host` names that receive decoys instead of reaching the app |
 | `LESHY_SECRET_KEY` | random | at least 32 bytes; set it so replays are recognised across restarts and instances |
@@ -81,7 +85,7 @@ Unknown `LESHY_*` variables, invalid values and a missing upstream stop startup 
 | `LESHY_MAX_HEADER_BYTES` | `16384` | request header limit, at least 8192 |
 | `LESHY_FLAG_TTL_SECS` | `3600` | how long a client stays flagged |
 | `LESHY_FLAG_CAPACITY` | `10000` | flagged clients and probe addresses remembered |
-| `LESHY_WAVE_THRESHOLD` | `15` | suspicious requests or upstream 404s that flag a client |
+| `LESHY_WAVE_THRESHOLD` | `15` | suspicious requests or unmatched upstream 404s that flag a client |
 | `LESHY_WAVE_WINDOW_SECS` | `60` | window for the wave threshold |
 | `LESHY_BREADCRUMBS` | `false` | add a `Link` header to upstream responses pointing into the maze |
 | `LESHY_INJECT_LINKS` | `false` | insert hidden maze links and comments into bounded HTML for suspected or flagged clients |
@@ -96,10 +100,33 @@ Unknown `LESHY_*` variables, invalid values and a missing upstream stop startup 
 
 Generate a key with `openssl rand -hex 32` and keep it in your secret manager. Start with `LESHY_MODE=report`, read the logs, then switch on `decoy` or `block`.
 
+## Route ownership
+
+A missing route and a missing resource on a real route both answer 404, so leshy learns which paths the app owns before deciding a 404 is a trap.
+
+- `LESHY_APP_PATHS` lists exact paths, single-segment templates such as `/api/users/{id}` and trailing `/*` prefixes. Invalid patterns stop startup.
+- `LESHY_OPENAPI_URL` points at an OpenAPI document fetched directly from that host and port, preferably on a separate internal listener from the public app. Leshy uses only the top-level `paths` keys, caps the document at 2 MiB and 4096 patterns, refreshes every `LESHY_OPENAPI_REFRESH_SECS`, and keeps the last good table when a fetch or parse fails. The document is never proxied or exposed by leshy.
+- When either source produces patterns, the table is authoritative for every request. A matching path is forwarded and its response, including 404, is returned unchanged with no trap-path signal. An unmatched path is forwarded first; a non-404 response is proxied unchanged, and only an upstream 404 becomes a decoy, using the catalog family for that path when one exists and the fallback trap otherwise.
+- Ownership is checked on every request with no per-path 200/404 cache, so dynamic resources such as `/api/users/123` keep their live status.
+- `LESHY_DECOY_WHEN=always` also makes blank 404s on unmatched paths trap-eligible, but it never skips the upstream check, never shadows a non-404 and never replaces a route in the table.
+- Upstream failures serve the decoy fallback for trap-eligible paths and return 502 or 504 for owned routes. Explicit block, decoy-host, isolation, shadow-write, shadow-upstream and replay actions remain opt in.
+
+```sh
+LESHY_UPSTREAM=http://127.0.0.1:3000
+LESHY_APP_PATHS='/api/users/{id},/static/*,/health'
+LESHY_OPENAPI_URL=http://127.0.0.1:3001/openapi.json
+LESHY_OPENAPI_REFRESH_SECS=60
+LESHY_LISTEN=0.0.0.0:8080
+leshy
+```
+
+Include frontend, static and API routes that your OpenAPI document does not describe, or leave `LESHY_APP_PATHS` and `LESHY_OPENAPI_URL` unset. With no route table leshy keeps catalog-only upstream-first behavior: every candidate trap path is still checked upstream first, and only an upstream 404 is replaced.
+
 ## Operating
 
 - Events are one JSON object per line on stdout with `severity`, `message`, `time`, `httpRequest` and fixed `event` values. Alerting recipes for Google Cloud Logging and Prometheus are in [`docs/alerting.md`](docs/alerting.md); the rule file is [`deploy/prometheus/leshy-rules.yml`](deploy/prometheus/leshy-rules.yml) and the GCP policy sample is [`deploy/gcp/secret-replay-alert.json`](deploy/gcp/secret-replay-alert.json).
 - Metrics and `/healthz` are served only on `LESHY_METRICS_LISTEN`; `/metrics` on the public port is forwarded to the app like any other path.
+- If `LESHY_OPENAPI_URL` fails to load or refresh, leshy prints one warning without the document contents and keeps the previous route table; startup still continues with configured patterns or no table.
 - Benchmark methodology, limits and older single-connection numbers are in [`docs/measurements.md`](docs/measurements.md).
 - `leshy lures` prints `.env.local`, `.mcp.json` and workspace manifest files with watermarked secrets for planting outside the proxy; it starts no server and writes no files.
 - Agent walkthroughs, including a scripted baseline and a live language-model run, are in [`docs/agent-run.md`](docs/agent-run.md).
@@ -113,12 +140,12 @@ The results below are medians of three runs on the shared 4-vCPU Linux workspace
 
 | Workload | Direct to app | Through leshy | Effect |
 | --- | --- | --- | --- |
-| Sequential `GET /index.html` (2 KB) | p50 0.069 ms, p95 0.084 ms | p50 0.156 ms, p95 0.249 ms | +0.087 ms added p50, +0.166 ms added p95 |
-| 16 connections, 2 KB page | 24,306 rps, p95 1.413 ms, p99 1.919 ms | 17,864 rps, p95 1.759 ms, p99 3.462 ms | about 74% of direct throughput; 83 µs leshy CPU per request |
-| 16 connections, 2 KB page, optional switches on | 24,306 rps | 16,998 rps | about 70-72% of direct throughput; 82 µs CPU per request |
-| 16 connections, 64 KB page | 863 MB/s, p95 2.278 ms, p99 3.134 ms | 654 MB/s, p95 3.139 ms, p99 4.535 ms | about 76% of direct throughput; 127 µs CPU per 64 KB page |
+| Sequential `GET /index.html` (2 KB) | p50 0.069 ms, p95 0.087 ms | p50 0.179 ms, p95 0.273 ms | +0.110 ms added p50, +0.186 ms added p95 |
+| 16 connections, 2 KB page | 22,548 rps, p95 1.509 ms, p99 2.031 ms | 18,021 rps, p95 1.795 ms, p99 2.431 ms | about 80% of direct throughput; 92 µs leshy CPU per request |
+| 16 connections, 2 KB page, optional switches on | 22,548 rps | 17,787 rps | about 79% of direct throughput; 94 µs CPU per request |
+| 16 connections, 64 KB page | 730.53 MB/s, p95 2.699 ms, p99 3.508 ms | 560.05 MB/s, p95 3.606 ms, p99 4.891 ms | about 77% of direct throughput; 144 µs CPU per 64 KB page |
 
-The optional-switches pass enables `LESHY_BREADCRUMBS`, `LESHY_INJECT_LINKS`, `LESHY_TARPIT_MS=250`, `LESHY_DISRUPTION` and `LESHY_SHADOW_WRITES` for an ordinary browser request; it does not add an artificial delay to the real route. Resource use was 1.4 MB RSS at startup, about 6.4 MB steady RSS after the 16-connection runs, 8.7 MB peak RSS, and 0 KB RSS growth on a second 1.5 second load. The stripped GNU release binary is 1,673,752 bytes and the static musl build is 1,811,304 bytes.
+The optional-switches pass enables `LESHY_BREADCRUMBS`, `LESHY_INJECT_LINKS`, `LESHY_TARPIT_MS=250`, `LESHY_DISRUPTION` and `LESHY_SHADOW_WRITES` for an ordinary browser request; it does not add an artificial delay to the real route. Resource use was 1.4 MB RSS at startup, about 6.4 MB steady RSS after the 16-connection runs, 8.4 MB peak RSS, and 0 KB RSS growth on a second 1.5 second load. The stripped GNU release binary is 1,746,800 bytes and the static musl build is 1,880,968 bytes.
 
 Reproduce the benchmark with `make bench` (or `./scripts/bench.sh`); `./scripts/measure.sh` remains the smaller single-connection check. Full methodology and budget notes are in [`docs/measurements.md`](docs/measurements.md).
 
@@ -132,7 +159,7 @@ python3 scripts/agent-run.py
 ./scripts/measure.sh
 ```
 
-`scripts/verify.sh` runs the release binary between a local upstream and curl for each strategy on and off. Rules for people and agents are in [`AGENTS.md`](AGENTS.md).
+`scripts/verify.sh` runs the release binary between a local upstream and curl for each strategy on and off, including configured route ownership, a private OpenAPI source on a separate port, dynamic 404/200/404 behavior and upstream-first traps. Rules for people and agents are in [`AGENTS.md`](AGENTS.md).
 
 ## Inspired by
 

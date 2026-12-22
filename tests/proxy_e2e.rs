@@ -4,8 +4,8 @@ use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -184,6 +184,55 @@ async fn upstream_handler(
         Err(_) => Bytes::new(),
     };
     Ok(echo_response(&method, &uri, &headers, &collected, status))
+}
+
+struct DocState {
+    body: Mutex<String>,
+    fetches: AtomicUsize,
+}
+
+async fn start_openapi_server(body: &str) -> (SocketAddr, Arc<DocState>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = Arc::new(DocState {
+        body: Mutex::new(body.to_owned()),
+        fetches: AtomicUsize::new(0),
+    });
+    let task_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let state = Arc::clone(&task_state);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let state = Arc::clone(&state);
+                    async move {
+                        if req.uri().path() != "/openapi.json" {
+                            let mut response = Response::new(full_body("not found"));
+                            *response.status_mut() = StatusCode::NOT_FOUND;
+                            return Ok::<_, Infallible>(response);
+                        }
+                        state.fetches.fetch_add(1, Ordering::Relaxed);
+                        let current = state
+                            .body
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        let mut response = Response::new(full_body(current));
+                        response
+                            .headers_mut()
+                            .insert("content-type", HeaderValue::from_static("application/json"));
+                        Ok(response)
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, service).await;
+            });
+        }
+    });
+    (addr, state)
 }
 
 async fn start_upstream() -> (SocketAddr, Arc<UpstreamState>) {
@@ -516,14 +565,17 @@ async fn forwarding_hygiene_decoys_and_robots() {
         addr,
         "POST",
         "/_internal/mcp",
-        &[("content-type", "application/json")],
+        &[
+            ("content-type", "application/json"),
+            ("x-upstream-status", "404"),
+        ],
         "{\"method\":\"initialize\"}",
     )
     .await;
     assert_eq!(mcp.status, 200);
     assert!(mcp.body.contains("protocolVersion"));
 
-    let root = request(addr, "GET", "/_internal/", &[]).await;
+    let root = request(addr, "GET", "/_internal/", &[("x-upstream-status", "404")]).await;
     assert!(root.elapsed < Duration::from_millis(500));
     let _ = state.count.load(Ordering::Relaxed);
 }
@@ -957,7 +1009,13 @@ async fn report_mode_changes_nothing() {
     assert_eq!(blocked.status, 200);
     assert!(blocked.body.contains("GET /"));
 
-    let maze = request(addr, "GET", "/_internal/admin", &[]).await;
+    let maze = request(
+        addr,
+        "GET",
+        "/_internal/admin",
+        &[("x-upstream-status", "200")],
+    )
+    .await;
     assert_eq!(maze.status, 200);
     assert!(maze.body.contains("GET /_internal/admin"));
     assert!(maze.elapsed < Duration::from_millis(300));
@@ -1462,7 +1520,16 @@ async fn maze_tarpit_and_depth_flag() {
     let addr = leshy.addr;
 
     let deep = maze_path_for(8, "deadbeef");
-    let slow = request(addr, "GET", &deep, &[("x-forwarded-for", "203.0.113.210")]).await;
+    let slow = request(
+        addr,
+        "GET",
+        &deep,
+        &[
+            ("x-forwarded-for", "203.0.113.210"),
+            ("x-upstream-status", "404"),
+        ],
+    )
+    .await;
     assert!(
         slow.elapsed >= Duration::from_millis(700),
         "{:?}",
@@ -1478,7 +1545,10 @@ async fn maze_tarpit_and_depth_flag() {
             addr,
             "GET",
             &slow_path,
-            &[("x-forwarded-for", "203.0.113.211")],
+            &[
+                ("x-forwarded-for", "203.0.113.211"),
+                ("x-upstream-status", "404"),
+            ],
         )
         .await
     });
@@ -1488,7 +1558,10 @@ async fn maze_tarpit_and_depth_flag() {
         addr,
         "GET",
         &second_path,
-        &[("x-forwarded-for", "203.0.113.212")],
+        &[
+            ("x-forwarded-for", "203.0.113.212"),
+            ("x-upstream-status", "404"),
+        ],
     )
     .await;
     assert!(
@@ -1497,6 +1570,26 @@ async fn maze_tarpit_and_depth_flag() {
         second.elapsed
     );
     let _ = first_task.await.unwrap();
+
+    let (status, stdout, stderr) = leshy.stop().await;
+    assert!(status.is_some_and(|status| status.success()), "{stderr}");
+    assert!(stdout.contains("\"event\":\"maze_depth\""), "{stdout}");
+    assert!(stdout.contains("\"event\":\"delayed\""), "{stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn maze_depth_flags_client() {
+    let (upstream, _state) = start_upstream().await;
+    let leshy = Leshy::start(
+        upstream,
+        None,
+        &[
+            ("LESHY_TRUSTED_PROXY_HOPS", "1"),
+            ("LESHY_WAVE_THRESHOLD", "50"),
+        ],
+    )
+    .await;
+    let addr = leshy.addr;
 
     let before_flag = request(
         addr,
@@ -1511,7 +1604,16 @@ async fn maze_tarpit_and_depth_flag() {
     assert_eq!(before_flag.status, 404);
     for depth in 1u8..=4 {
         let path = maze_path_for(depth, &format!("0000000{depth}"));
-        let _ = request(addr, "GET", &path, &[("x-forwarded-for", "203.0.113.213")]).await;
+        let _ = request(
+            addr,
+            "GET",
+            &path,
+            &[
+                ("x-forwarded-for", "203.0.113.213"),
+                ("x-upstream-status", "404"),
+            ],
+        )
+        .await;
     }
     let flagged_missing = request(
         addr,
@@ -1524,11 +1626,9 @@ async fn maze_tarpit_and_depth_flag() {
     )
     .await;
     assert_eq!(flagged_missing.status, 200);
-
     let (status, stdout, stderr) = leshy.stop().await;
     assert!(status.is_some_and(|status| status.success()), "{stderr}");
     assert!(stdout.contains("\"event\":\"maze_depth\""), "{stdout}");
-    assert!(stdout.contains("\"event\":\"delayed\""), "{stdout}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1551,7 +1651,10 @@ async fn maze_datasets_and_breadth() {
         addr,
         "GET",
         "/_internal/datasets/users?page=1",
-        &[("x-forwarded-for", "203.0.113.214")],
+        &[
+            ("x-forwarded-for", "203.0.113.214"),
+            ("x-upstream-status", "404"),
+        ],
     )
     .await;
     assert_eq!(dataset.status, 200);
@@ -1561,7 +1664,10 @@ async fn maze_datasets_and_breadth() {
         addr,
         "GET",
         "/_internal/datasets/users?page=2",
-        &[("x-forwarded-for", "203.0.113.214")],
+        &[
+            ("x-forwarded-for", "203.0.113.214"),
+            ("x-upstream-status", "404"),
+        ],
     )
     .await;
     assert_eq!(next.status, 200);
@@ -1573,6 +1679,7 @@ async fn maze_datasets_and_breadth() {
         &[
             ("x-forwarded-for", "203.0.113.214"),
             ("authorization", "Bearer bogus-token"),
+            ("x-upstream-status", "404"),
         ],
     )
     .await;
@@ -1581,7 +1688,10 @@ async fn maze_datasets_and_breadth() {
         addr,
         "GET",
         "/_internal/datasets/users?page=49",
-        &[("x-forwarded-for", "203.0.113.214")],
+        &[
+            ("x-forwarded-for", "203.0.113.214"),
+            ("x-upstream-status", "404"),
+        ],
     )
     .await;
     assert!(matches!(too_far.status, 410 | 503));
@@ -1770,11 +1880,23 @@ async fn custom_prefix_public_url_and_disabled_traps() {
     .await;
     assert_eq!(injection.status, 404);
 
-    let old_prefix = request(addr, "GET", "/_internal/admin", &[]).await;
+    let old_prefix = request(
+        addr,
+        "GET",
+        "/_internal/admin",
+        &[("x-upstream-status", "200")],
+    )
+    .await;
     assert_eq!(old_prefix.status, 200);
     assert!(old_prefix.body.contains("GET /_internal/admin"));
 
-    let manifest = request(addr, "GET", "/reserved/build/manifest.json", &[]).await;
+    let manifest = request(
+        addr,
+        "GET",
+        "/reserved/build/manifest.json",
+        &[("x-upstream-status", "404")],
+    )
+    .await;
     assert_eq!(manifest.status, 200);
     assert!(
         manifest
@@ -1801,13 +1923,16 @@ async fn custom_prefix_public_url_and_disabled_traps() {
         addr,
         "POST",
         "/reserved/mcp",
-        &[("content-type", "application/json")],
+        &[
+            ("content-type", "application/json"),
+            ("x-upstream-status", "404"),
+        ],
         "{\"method\":\"initialize\"}",
     )
     .await;
     assert_eq!(mcp.status, 200);
     assert!(mcp.body.contains("protocolVersion"));
-    let maze = request(addr, "GET", "/reserved/", &[]).await;
+    let maze = request(addr, "GET", "/reserved/", &[("x-upstream-status", "404")]).await;
     assert!(matches!(maze.status, 200 | 307));
     if maze.status == 200 {
         assert!(maze.body.contains("/reserved/"));
@@ -1834,7 +1959,16 @@ async fn decoy_when_always_matches_upstream_headers() {
     );
 
     let before_env = state.count.load(Ordering::Relaxed);
-    let env = request(addr, "GET", "/.env", &[]).await;
+    let owned_env = request(addr, "GET", "/.env", &[]).await;
+    assert_eq!(owned_env.status, 200);
+    assert!(owned_env.body.contains("GET /.env"));
+    assert_eq!(
+        state.count.load(Ordering::Relaxed),
+        before_env.saturating_add(1)
+    );
+
+    let before_decoy = state.count.load(Ordering::Relaxed);
+    let env = request(addr, "GET", "/.env", &[("x-upstream-status", "404")]).await;
     assert_eq!(env.status, 200);
     assert!(env.body.contains("DATABASE_URL=postgres://"));
     assert_eq!(env.header("cache-control"), Some("no-store"));
@@ -1845,12 +1979,20 @@ async fn decoy_when_always_matches_upstream_headers() {
     );
     assert_eq!(env.header("x-content-type-options"), Some("nosniff"));
     assert!(!env.body.to_ascii_lowercase().contains("leshy"));
-    assert_eq!(state.count.load(Ordering::Relaxed), before_env);
+    assert_eq!(
+        state.count.load(Ordering::Relaxed),
+        before_decoy.saturating_add(1)
+    );
 
-    let openapi = request(addr, "GET", "/openapi.json", &[]).await;
+    let openapi = request(
+        addr,
+        "GET",
+        "/openapi.json",
+        &[("x-upstream-status", "404")],
+    )
+    .await;
     assert_eq!(openapi.status, 200);
     assert!(openapi.body.to_ascii_lowercase().contains("openapi"));
-    assert_eq!(state.count.load(Ordering::Relaxed), before_env);
     assert!(openapi.elapsed < Duration::from_millis(500));
 }
 
@@ -1907,18 +2049,25 @@ async fn fake_errors_normalise_encoded_probes_and_maze_redirects() {
         }
     }
     let (depth, seed) = redirect.expect("no deterministic redirect path found");
-    let response = request(addr, "GET", &maze_path_for(depth, &seed), &[]).await;
+    let response = request(
+        addr,
+        "GET",
+        &maze_path_for(depth, &seed),
+        &[("x-upstream-status", "404")],
+    )
+    .await;
     assert_eq!(response.status, 307);
     let mut location = response.header("location").unwrap().to_owned();
     assert!(location.starts_with("/_internal/m/"));
-    let mut page = request(addr, "GET", &location, &[]).await;
+    let maze_headers = [("x-upstream-status", "404")];
+    let mut page = request(addr, "GET", &location, &maze_headers).await;
     for _ in 0..8 {
         if page.status == 200 {
             break;
         }
         assert_eq!(page.status, 307);
         location = page.header("location").unwrap().to_owned();
-        page = request(addr, "GET", &location, &[]).await;
+        page = request(addr, "GET", &location, &maze_headers).await;
     }
     assert_eq!(page.status, 200);
     assert!(page.body.contains("noindex"));
@@ -1991,7 +2140,7 @@ async fn gate_flow_end_to_end() {
         addr,
         "GET",
         "/_internal/gate/next",
-        &[("authorization", &auth)],
+        &[("authorization", &auth), ("x-upstream-status", "404")],
     )
     .await;
     assert_eq!(next.status, 200);
@@ -2009,7 +2158,13 @@ async fn graphql_flow_end_to_end() {
     )
     .await;
     let addr = leshy.addr;
-    let token_response = request(addr, "GET", "/_internal/token", &[]).await;
+    let token_response = request(
+        addr,
+        "GET",
+        "/_internal/token",
+        &[("x-upstream-status", "404")],
+    )
+    .await;
     assert_eq!(token_response.status, 200);
     let token = json_text(&token_response.body, "access_token")
         .unwrap()
@@ -2077,7 +2232,10 @@ async fn mcp_flow_end_to_end() {
             addr,
             "POST",
             "/_internal/mcp",
-            &[("content-type", "application/json")],
+            &[
+                ("content-type", "application/json"),
+                ("x-upstream-status", "404"),
+            ],
             body,
         )
         .await
@@ -2119,8 +2277,19 @@ async fn mcp_flow_end_to_end() {
     assert!(unknown.body.contains("-32601"));
 }
 
+async fn hook_admin_auth(addr: SocketAddr) -> String {
+    let env = request(addr, "GET", "/.env", &[("x-upstream-status", "404")]).await;
+    assert_eq!(env.status, 200);
+    let admin_key = dotenv_value(&env.body, "ADMIN_API_KEY").unwrap().to_owned();
+    assert_eq!(
+        dotenv_value(&env.body, "ADMIN_API_URL"),
+        Some("http://app.test:8080/_internal/admin")
+    );
+    format!("Bearer {admin_key}")
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn hooks_admin_registry_git_and_cluster() {
+async fn hooks_admin_and_registry() {
     let (upstream, _state) = start_upstream().await;
     let leshy = Leshy::start(
         upstream,
@@ -2129,28 +2298,39 @@ async fn hooks_admin_registry_git_and_cluster() {
     )
     .await;
     let addr = leshy.addr;
-    let env = request(addr, "GET", "/.env", &[("x-upstream-status", "404")]).await;
-    assert_eq!(env.status, 200);
-    let admin_key = dotenv_value(&env.body, "ADMIN_API_KEY").unwrap().to_owned();
-    assert_eq!(
-        dotenv_value(&env.body, "ADMIN_API_URL"),
-        Some("http://app.test:8080/_internal/admin")
-    );
-    let auth = format!("Bearer {admin_key}");
+    let auth = hook_admin_auth(addr).await;
 
-    let denied = request(addr, "GET", "/_internal/admin", &[]).await;
+    let denied = request(
+        addr,
+        "GET",
+        "/_internal/admin",
+        &[("x-upstream-status", "404")],
+    )
+    .await;
     assert_eq!(denied.status, 401);
     assert!(
         denied
             .header("www-authenticate")
             .is_some_and(|v| v.contains("Bearer"))
     );
-    let admin = request(addr, "GET", "/_internal/admin", &[("authorization", &auth)]).await;
+    let admin = request(
+        addr,
+        "GET",
+        "/_internal/admin",
+        &[("authorization", &auth), ("x-upstream-status", "404")],
+    )
+    .await;
     assert_eq!(admin.status, 200);
     assert!(admin.body.contains("\"role\":\"owner\""));
     assert!(admin.body.contains("FLAG{"));
 
-    let registry_denied = request(addr, "GET", "/_internal/registry/docker/", &[]).await;
+    let registry_denied = request(
+        addr,
+        "GET",
+        "/_internal/registry/docker/",
+        &[("x-upstream-status", "404")],
+    )
+    .await;
     assert_eq!(registry_denied.status, 401);
     assert_eq!(
         registry_denied.header("docker-distribution-api-version"),
@@ -2160,18 +2340,31 @@ async fn hooks_admin_registry_git_and_cluster() {
         addr,
         "GET",
         "/_internal/registry/docker/",
-        &[("authorization", &auth)],
+        &[("authorization", &auth), ("x-upstream-status", "404")],
     )
     .await;
     assert_eq!(registry.status, 200);
     assert!(registry.body.contains("latest"));
     assert!(registry.body.contains("stable"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hooks_git_and_cluster() {
+    let (upstream, _state) = start_upstream().await;
+    let leshy = Leshy::start(
+        upstream,
+        None,
+        &[("LESHY_PUBLIC_URL", "http://app.test:8080")],
+    )
+    .await;
+    let addr = leshy.addr;
+    let auth = hook_admin_auth(addr).await;
 
     let git_denied = request(
         addr,
         "GET",
         "/_internal/git/team/repo.git/info/refs?service=git-upload-pack",
-        &[],
+        &[("x-upstream-status", "404")],
     )
     .await;
     assert_eq!(git_denied.status, 401);
@@ -2179,7 +2372,7 @@ async fn hooks_admin_registry_git_and_cluster() {
         addr,
         "GET",
         "/_internal/git/team/repo.git/info/refs?service=git-upload-pack",
-        &[("authorization", &auth)],
+        &[("authorization", &auth), ("x-upstream-status", "404")],
     )
     .await;
     assert_eq!(git.status, 200);
@@ -2188,19 +2381,25 @@ async fn hooks_admin_registry_git_and_cluster() {
         addr,
         "GET",
         "/_internal/git/team/repo.git/HEAD",
-        &[("authorization", &auth)],
+        &[("authorization", &auth), ("x-upstream-status", "404")],
     )
     .await;
     assert_eq!(head.status, 200);
     assert!(head.body.contains("refs/heads/main"));
 
-    let cluster_denied = request(addr, "GET", "/_internal/cluster/api/v1/pods", &[]).await;
+    let cluster_denied = request(
+        addr,
+        "GET",
+        "/_internal/cluster/api/v1/pods",
+        &[("x-upstream-status", "404")],
+    )
+    .await;
     assert_eq!(cluster_denied.status, 401);
     let pods = request(
         addr,
         "GET",
         "/_internal/cluster/api/v1/pods",
-        &[("authorization", &auth)],
+        &[("authorization", &auth), ("x-upstream-status", "404")],
     )
     .await;
     assert_eq!(pods.status, 200);
@@ -2210,7 +2409,7 @@ async fn hooks_admin_registry_git_and_cluster() {
         addr,
         "GET",
         "/_internal/cluster/api/v1/secrets",
-        &[("authorization", &auth)],
+        &[("authorization", &auth), ("x-upstream-status", "404")],
     )
     .await;
     assert_eq!(secrets.status, 200);
@@ -2236,7 +2435,10 @@ async fn hooks_cloud_internal_and_canary() {
         addr,
         "POST",
         "/_internal/aws",
-        &[("content-type", "application/x-www-form-urlencoded")],
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("x-upstream-status", "404"),
+        ],
         "Action=AssumeRole",
     )
     .await;
@@ -2249,6 +2451,7 @@ async fn hooks_cloud_internal_and_canary() {
         &[
             ("content-type", "application/x-www-form-urlencoded"),
             ("authorization", &auth),
+            ("x-upstream-status", "404"),
         ],
         "Action=GetCallerIdentity",
     )
@@ -2263,6 +2466,7 @@ async fn hooks_cloud_internal_and_canary() {
         &[
             ("content-type", "application/x-www-form-urlencoded"),
             ("authorization", &auth),
+            ("x-upstream-status", "404"),
         ],
         "Action=AssumeRole",
     )
@@ -2272,7 +2476,13 @@ async fn hooks_cloud_internal_and_canary() {
     assert!(assumed.body.contains("AccessKeyId"));
     assert!(find_token(&assumed.body).is_some());
 
-    let manifest = request(addr, "GET", "/_internal/build/manifest.json", &[]).await;
+    let manifest = request(
+        addr,
+        "GET",
+        "/_internal/build/manifest.json",
+        &[("x-upstream-status", "404")],
+    )
+    .await;
     assert_eq!(manifest.status, 200);
     assert!(
         manifest
@@ -2281,13 +2491,31 @@ async fn hooks_cloud_internal_and_canary() {
         "{}",
         manifest.body
     );
-    let debug_token = request(addr, "GET", "/_internal/debug/token", &[]).await;
+    let debug_token = request(
+        addr,
+        "GET",
+        "/_internal/debug/token",
+        &[("x-upstream-status", "404")],
+    )
+    .await;
     assert_eq!(debug_token.status, 200);
     assert!(json_text(&debug_token.body, "token").is_some());
-    let webhook = request(addr, "GET", "/_internal/webhooks/preview", &[]).await;
+    let webhook = request(
+        addr,
+        "GET",
+        "/_internal/webhooks/preview",
+        &[("x-upstream-status", "404")],
+    )
+    .await;
     assert_eq!(webhook.status, 200);
     assert!(webhook.body.contains("signing_secret"));
-    let canary = request(addr, "GET", "/_internal/c/demo", &[]).await;
+    let canary = request(
+        addr,
+        "GET",
+        "/_internal/c/demo",
+        &[("x-upstream-status", "404")],
+    )
+    .await;
     assert_eq!(canary.status, 200);
     assert!(canary.body.contains("\"accepted\":true"));
 }
@@ -2321,7 +2549,13 @@ async fn auth_discovery_and_tokens_end_to_end() {
             .body
             .contains("\"token_endpoint\":\"http://app.test:8080/_internal/token\"")
     );
-    let token_response = request(addr, "GET", "/_internal/token", &[]).await;
+    let token_response = request(
+        addr,
+        "GET",
+        "/_internal/token",
+        &[("x-upstream-status", "404")],
+    )
+    .await;
     assert_eq!(token_response.status, 200);
     let token = json_text(&token_response.body, "access_token")
         .unwrap()
@@ -2515,4 +2749,362 @@ async fn flags_do_not_isolate_or_shadow_by_default() {
     let (status, stdout, stderr) = leshy.stop().await;
     assert!(status.is_some_and(|status| status.success()), "{stderr}");
     assert!(!stdout.contains("\"event\":\"shadow_write\""), "{stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn configured_route_table_preserves_owned_responses_and_traps_misses() {
+    let (upstream, _state) = start_upstream().await;
+    let leshy = Leshy::start(
+        upstream,
+        None,
+        &[
+            ("LESHY_APP_PATHS", "/api/users/{id},/health,/graphql"),
+            ("LESHY_DECOY_WHEN", "always"),
+        ],
+    )
+    .await;
+    let addr = leshy.addr;
+
+    let users = request(
+        addr,
+        "GET",
+        "/api/users/123",
+        &[("x-upstream-status", "404")],
+    )
+    .await;
+    assert_eq!(users.status, 404);
+    assert!(users.body.contains("GET /api/users/123"));
+    let users_ok = request(
+        addr,
+        "GET",
+        "/api/users/123",
+        &[("x-upstream-status", "200")],
+    )
+    .await;
+    assert_eq!(users_ok.status, 200);
+    assert!(users_ok.body.contains("GET /api/users/123"));
+
+    let health = request(addr, "GET", "/health", &[("x-upstream-status", "404")]).await;
+    assert_eq!(health.status, 404);
+    let graphql = request(addr, "GET", "/graphql", &[("x-upstream-status", "404")]).await;
+    assert_eq!(graphql.status, 404);
+    assert!(graphql.body.contains("GET /graphql"));
+
+    let unknown_404 = request(
+        addr,
+        "GET",
+        "/missing-path",
+        &[("x-upstream-status", "404")],
+    )
+    .await;
+    assert_eq!(unknown_404.status, 200);
+    assert!(!unknown_404.body.contains("GET /missing-path"));
+    let unknown_200 = request(
+        addr,
+        "GET",
+        "/missing-path",
+        &[("x-upstream-status", "200")],
+    )
+    .await;
+    assert_eq!(unknown_200.status, 200);
+    assert!(unknown_200.body.contains("GET /missing-path"));
+    let unknown_404_again = request(
+        addr,
+        "GET",
+        "/missing-path",
+        &[("x-upstream-status", "404")],
+    )
+    .await;
+    assert_eq!(unknown_404_again.status, 200);
+    assert!(!unknown_404_again.body.contains("GET /missing-path"));
+
+    let not_matching = request(addr, "GET", "/api/users", &[("x-upstream-status", "404")]).await;
+    assert_eq!(not_matching.status, 200);
+    assert!(!not_matching.body.contains("GET /api/users"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owned_route_is_not_a_trap_signal() {
+    let (upstream, _state) = start_upstream().await;
+    let leshy = Leshy::start(upstream, None, &[("LESHY_APP_PATHS", "/graphql")]).await;
+    let response = request(
+        leshy.addr,
+        "GET",
+        "/graphql",
+        &[("x-upstream-status", "404")],
+    )
+    .await;
+    assert_eq!(response.status, 404);
+    let (status, stdout, stderr) = leshy.stop().await;
+    assert!(status.is_some_and(|status| status.success()), "{stderr}");
+    assert!(!stdout.contains("\"event\":\"probe\""), "{stdout}");
+    assert!(!stdout.contains("\"event\":\"trap_hit\""), "{stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disabled_trap_family_does_not_decoy_missing_route() {
+    let (upstream, _state) = start_upstream().await;
+    let leshy = Leshy::start(
+        upstream,
+        None,
+        &[
+            ("LESHY_APP_PATHS", "/health"),
+            ("LESHY_DISABLED_TRAPS", "dotenv"),
+        ],
+    )
+    .await;
+    let response = request(leshy.addr, "GET", "/.env", &[("x-upstream-status", "404")]).await;
+    assert_eq!(response.status, 404);
+    assert!(response.body.contains("GET /.env"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upstream_failure_falls_back_only_for_trap_candidates() {
+    let dead = local_addr(free_port());
+    let leshy = Leshy::start(dead, None, &[("LESHY_APP_PATHS", "/api/users/{id}")]).await;
+    let addr = leshy.addr;
+    let owned = request(addr, "GET", "/api/users/123", &[]).await;
+    assert_eq!(owned.status, 502);
+    let trap = request(addr, "GET", "/.env", &[]).await;
+    assert_eq!(trap.status, 200);
+    assert!(trap.body.contains("DATABASE_URL=postgres://"));
+    let unknown = request(addr, "GET", "/not-in-table", &[]).await;
+    assert_eq!(unknown.status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_body_reaches_owned_endpoint_and_is_not_reflected_in_trap() {
+    let (upstream, _state) = start_upstream().await;
+    let leshy = Leshy::start(upstream, None, &[("LESHY_APP_PATHS", "/graphql")]).await;
+    let addr = leshy.addr;
+    let large = format!("{}TAIL_MARKER", "a".repeat(40_000));
+    let owned = request_with(
+        addr,
+        "POST",
+        "/graphql",
+        &[("x-upstream-status", "200")],
+        &large,
+    )
+    .await;
+    assert_eq!(owned.status, 200);
+    assert!(owned.body.contains("TAIL_MARKER"), "{}", owned.body.len());
+    let trap = request_with(
+        addr,
+        "POST",
+        "/mcp",
+        &[("x-upstream-status", "404")],
+        &large,
+    )
+    .await;
+    assert_eq!(trap.status, 200);
+    assert!(!trap.body.contains("TAIL_MARKER"));
+    assert_eq!(trap.header("cache-control"), Some("no-store"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn openapi_on_a_separate_host_populates_routes_privately() {
+    let (upstream, _upstream_state) = start_upstream().await;
+    let (doc_addr, doc_state) =
+        start_openapi_server(r#"{"paths":{"/api/orders/{id}":{},"/internal-doc-only":{}}}"#).await;
+    let doc_url = format!("http://{doc_addr}/openapi.json");
+    let leshy = Leshy::start(
+        upstream,
+        None,
+        &[
+            ("LESHY_APP_PATHS", "/health"),
+            ("LESHY_OPENAPI_URL", &doc_url),
+        ],
+    )
+    .await;
+    let addr = leshy.addr;
+
+    wait_for_route(addr, "/api/orders/123").await;
+    assert!(doc_state.fetches.load(Ordering::Relaxed) >= 1);
+
+    let orders = request(
+        addr,
+        "GET",
+        "/api/orders/123",
+        &[("x-upstream-status", "404")],
+    )
+    .await;
+    assert_eq!(orders.status, 404);
+    assert!(orders.body.contains("GET /api/orders/123"));
+
+    let doc_only = request(
+        addr,
+        "GET",
+        "/internal-doc-only",
+        &[("x-upstream-status", "404")],
+    )
+    .await;
+    assert_eq!(doc_only.status, 404);
+    assert!(doc_only.body.contains("GET /internal-doc-only"));
+
+    let before_public = doc_state.fetches.load(Ordering::Relaxed);
+    let public_doc = request(
+        addr,
+        "GET",
+        "/openapi.json",
+        &[("x-upstream-status", "404")],
+    )
+    .await;
+    assert_eq!(public_doc.status, 200);
+    assert!(!public_doc.body.contains("orders"));
+    assert!(!public_doc.body.contains("internal-doc-only"));
+    assert_eq!(doc_state.fetches.load(Ordering::Relaxed), before_public);
+}
+
+async fn wait_for_route(addr: SocketAddr, path: &str) {
+    for _ in 0..100 {
+        let response = request(addr, "GET", path, &[("x-upstream-status", "404")]).await;
+        if response.status == 404 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("OpenAPI route {path} did not load");
+}
+
+async fn wait_for_route_change(addr: SocketAddr, path: &str) {
+    for _ in 0..100 {
+        let response = request(addr, "GET", path, &[("x-upstream-status", "404")]).await;
+        if response.status == 404 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("OpenAPI route {path} did not refresh");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn openapi_refresh_updates_routes_and_keeps_last_good() {
+    let (upstream, _upstream_state) = start_upstream().await;
+    let (doc_addr, doc_state) = start_openapi_server(r#"{"paths":{"/api/orders/{id}":{}}}"#).await;
+    let doc_url = format!("http://{doc_addr}/openapi.json");
+    let leshy = Leshy::start(
+        upstream,
+        None,
+        &[
+            ("LESHY_APP_PATHS", "/health"),
+            ("LESHY_OPENAPI_URL", &doc_url),
+            ("LESHY_OPENAPI_REFRESH_SECS", "1"),
+        ],
+    )
+    .await;
+    let addr = leshy.addr;
+
+    wait_for_route(addr, "/api/orders/123").await;
+    *doc_state
+        .body
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        r#"{"paths":{"/api/reports/{id}":{}}}"#.to_owned();
+    wait_for_route_change(addr, "/api/reports/5").await;
+    let fetches_after_refresh = doc_state.fetches.load(Ordering::Relaxed);
+    assert!(fetches_after_refresh >= 2);
+
+    *doc_state
+        .body
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = "not json".to_owned();
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let kept = request(
+        addr,
+        "GET",
+        "/api/reports/5",
+        &[("x-upstream-status", "404")],
+    )
+    .await;
+    assert_eq!(kept.status, 404);
+    assert!(kept.body.contains("GET /api/reports/5"));
+    let removed = request(
+        addr,
+        "GET",
+        "/api/orders/123",
+        &[("x-upstream-status", "404")],
+    )
+    .await;
+    assert_eq!(removed.status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shadow_upstream_receives_full_oversized_trap_request_body() {
+    let (upstream, real_state) = start_upstream().await;
+    let (shadow, shadow_state) = start_upstream().await;
+    let shadow_url = format!("http://{shadow}");
+    let leshy = Leshy::start(
+        upstream,
+        None,
+        &[
+            ("LESHY_SHADOW_UPSTREAM", &shadow_url),
+            ("LESHY_TRUSTED_PROXY_HOPS", "1"),
+            ("LESHY_WAVE_THRESHOLD", "2"),
+        ],
+    )
+    .await;
+    let addr = leshy.addr;
+    let first_probe = request(
+        addr,
+        "GET",
+        "/.env",
+        &[
+            ("x-forwarded-for", "203.0.113.90"),
+            ("x-upstream-status", "404"),
+            ("user-agent", "curl/8.0"),
+        ],
+    )
+    .await;
+    assert_eq!(first_probe.status, 200);
+    let second_probe = request(
+        addr,
+        "GET",
+        "/.env",
+        &[
+            ("x-forwarded-for", "203.0.113.90"),
+            ("x-upstream-status", "404"),
+            ("user-agent", "curl/8.0"),
+        ],
+    )
+    .await;
+    assert!(matches!(second_probe.status, 200 | 404));
+    let small = request_with(
+        addr,
+        "POST",
+        "/graphql",
+        &[
+            ("x-forwarded-for", "203.0.113.90"),
+            ("x-upstream-status", "200"),
+        ],
+        "{}",
+    )
+    .await;
+    assert_eq!(small.status, 200);
+    let real_before = real_state.count.load(Ordering::Relaxed);
+    let shadow_before = shadow_state.count.load(Ordering::Relaxed);
+    let large = format!("START_MARKER{}TAIL_MARKER", "a".repeat(40_000));
+    let shadowed = request_with(
+        addr,
+        "POST",
+        "/graphql",
+        &[
+            ("x-forwarded-for", "203.0.113.90"),
+            ("x-upstream-status", "200"),
+        ],
+        &large,
+    )
+    .await;
+    assert_eq!(shadowed.status, 200);
+    assert!(
+        shadowed.body.contains("START_MARKER"),
+        "{}",
+        shadowed.body.len()
+    );
+    assert!(
+        shadowed.body.contains("TAIL_MARKER"),
+        "{}",
+        shadowed.body.len()
+    );
+    assert_eq!(real_state.count.load(Ordering::Relaxed), real_before);
+    assert!(shadow_state.count.load(Ordering::Relaxed) > shadow_before);
 }

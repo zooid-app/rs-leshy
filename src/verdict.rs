@@ -6,6 +6,7 @@ use std::net::IpAddr;
 
 use crate::config::{Config, DecoyWhen, Mode};
 use crate::flags::{ActorClass, is_private_or_loopback};
+use crate::routes::RouteStatus;
 use crate::trap::{Trap, under};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +35,7 @@ pub struct Context<'a> {
     pub flagged_class: Option<ActorClass>,
     pub allowed: bool,
     pub trap: Option<Trap>,
+    pub route_status: RouteStatus,
     pub decoy_host: bool,
 }
 
@@ -230,16 +232,17 @@ pub fn decide(ctx: &Context<'_>) -> Decision {
             breadcrumbs: false,
         };
     }
-    if let Some(trap) = ctx.trap
-        && under(ctx.path, &ctx.config.prefix)
-    {
-        return Decision {
-            action: Action::Local(trap),
-            decoy_on_not_found: None,
-            breadcrumbs: false,
-        };
-    }
     if ctx.flagged && ctx.config.shadow_upstream.is_some() {
+        if ctx.route_status != RouteStatus::Owned
+            && under(ctx.path, &ctx.config.prefix)
+            && let Some(trap) = ctx.trap
+        {
+            return Decision {
+                action: Action::Local(trap),
+                decoy_on_not_found: None,
+                breadcrumbs: false,
+            };
+        }
         return Decision {
             action: Action::Shadow,
             decoy_on_not_found: None,
@@ -269,23 +272,44 @@ pub fn decide(ctx: &Context<'_>) -> Decision {
             breadcrumbs: false,
         };
     }
-    if let Some(trap) = ctx.trap
-        && ctx.config.decoy_when == DecoyWhen::Always
-    {
-        return Decision {
-            action: Action::Local(trap),
-            decoy_on_not_found: None,
-            breadcrumbs: false,
-        };
-    }
-    let decoy_on_not_found = ctx
-        .trap
-        .or_else(|| (ctx.flagged && ctx.config.mode == Mode::Decoy).then_some(Trap::Fallback));
     Decision {
         action: Action::Forward,
-        decoy_on_not_found,
+        decoy_on_not_found: decoy_trap(ctx),
         breadcrumbs: ctx.config.switches.breadcrumbs,
     }
+}
+
+fn decoy_trap(ctx: &Context<'_>) -> Option<Trap> {
+    match ctx.route_status {
+        RouteStatus::Owned => None,
+        RouteStatus::Missing => {
+            if matching_trap_disabled(ctx) {
+                None
+            } else {
+                ctx.trap.or_else(|| fallback_trap(ctx.config))
+            }
+        }
+        RouteStatus::Untracked => {
+            if let Some(trap) = ctx.trap {
+                Some(trap)
+            } else if ctx.config.decoy_when == DecoyWhen::Always
+                || (ctx.flagged && ctx.config.mode == Mode::Decoy)
+            {
+                fallback_trap(ctx.config)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn fallback_trap(config: &Config) -> Option<Trap> {
+    (!config.disabled_traps.contains(&Trap::Fallback)).then_some(Trap::Fallback)
+}
+
+fn matching_trap_disabled(ctx: &Context<'_>) -> bool {
+    Trap::for_path_with_prefix(ctx.path, &ctx.config.prefix)
+        .is_some_and(|trap| ctx.config.disabled_traps.contains(&trap))
 }
 
 pub fn can_inject_into_upstream(ctx: &Context<'_>) -> bool {
@@ -324,6 +348,7 @@ mod tests {
     };
     use crate::config::{Config, ConfigError, Mode};
     use crate::flags::ActorClass;
+    use crate::routes::RouteStatus;
     use crate::trap::Trap;
 
     fn config(extra: &[(&str, &str)]) -> Config {
@@ -351,6 +376,7 @@ mod tests {
             flagged_class: None,
             allowed: false,
             trap,
+            route_status: RouteStatus::Untracked,
             decoy_host: false,
         }
     }
@@ -374,21 +400,62 @@ mod tests {
     }
 
     #[test]
-    fn decoy_when_always_answers_locally() {
+    fn decoy_when_always_waits_for_upstream() {
         let config = config(&[("LESHY_DECOY_WHEN", "always")]);
         let decision = decide(&ctx(&config, Some(Trap::DotEnv)));
-        assert_eq!(decision.action, Action::Local(Trap::DotEnv));
+        assert_eq!(decision.action, Action::Forward);
+        assert_eq!(decision.decoy_on_not_found, Some(Trap::DotEnv));
+        let mut unknown = ctx(&config, None);
+        unknown.path = "/unknown";
+        let decision = decide(&unknown);
+        assert_eq!(decision.action, Action::Forward);
+        assert_eq!(decision.decoy_on_not_found, Some(Trap::Fallback));
     }
 
     #[test]
-    fn prefix_traps_are_local() {
+    fn prefix_traps_wait_for_upstream() {
         let config = config(&[]);
         let mut maze = ctx(&config, Some(Trap::Maze));
         maze.path = "/_internal/x";
-        assert_eq!(decide(&maze).action, Action::Local(Trap::Maze));
+        let decision = decide(&maze);
+        assert_eq!(decision.action, Action::Forward);
+        assert_eq!(decision.decoy_on_not_found, Some(Trap::Maze));
         let mut mcp = ctx(&config, Some(Trap::Mcp));
         mcp.path = "/_internal/mcp";
-        assert_eq!(decide(&mcp).action, Action::Local(Trap::Mcp));
+        let decision = decide(&mcp);
+        assert_eq!(decision.action, Action::Forward);
+        assert_eq!(decision.decoy_on_not_found, Some(Trap::Mcp));
+    }
+
+    #[test]
+    fn owned_routes_never_swap_not_found() {
+        let config = config(&[]);
+        let mut context = ctx(&config, Some(Trap::DotEnv));
+        context.route_status = RouteStatus::Owned;
+        context.flagged = true;
+        let decision = decide(&context);
+        assert_eq!(decision.action, Action::Forward);
+        assert_eq!(decision.decoy_on_not_found, None);
+    }
+
+    #[test]
+    fn missing_routes_use_catalog_or_fallback_decoy() {
+        let config = config(&[]);
+        let mut context = ctx(&config, Some(Trap::DotEnv));
+        context.route_status = RouteStatus::Missing;
+        assert_eq!(decide(&context).decoy_on_not_found, Some(Trap::DotEnv));
+        let mut unknown = ctx(&config, None);
+        unknown.route_status = RouteStatus::Missing;
+        assert_eq!(decide(&unknown).decoy_on_not_found, Some(Trap::Fallback));
+    }
+
+    #[test]
+    fn disabled_trap_suppresses_missing_route_decoy() {
+        let config = config(&[("LESHY_DISABLED_TRAPS", "dotenv")]);
+        let mut context = ctx(&config, None);
+        context.path = "/.env";
+        context.route_status = RouteStatus::Missing;
+        assert_eq!(decide(&context).decoy_on_not_found, None);
     }
 
     #[test]

@@ -6,13 +6,13 @@ Measured on the shared 4-vCPU Linux workspace with `target/release/leshy` and `m
 
 | Metric | Direct to app | Through leshy | Effect |
 | --- | --- | --- | --- |
-| Sequential `GET /index.html` (2 KB), p50 | 0.069 ms | 0.156 ms | +0.087 ms |
-| Sequential `GET /index.html` (2 KB), p95 | 0.084 ms | 0.249 ms | +0.166 ms |
-| 16 connections, 2 KB page throughput | 24,306 rps | 17,864 rps | 73.5% of direct |
-| 16 connections, 2 KB page latency | p95 1.413 ms, p99 1.919 ms | p95 1.759 ms, p99 3.462 ms | 83 µs leshy CPU per request |
-| 16 connections, 2 KB page with optional switches on | 24,306 rps | 16,998 rps | about 70-72% of direct throughput; 82 µs CPU per request |
-| 16 connections, 64 KB page throughput | 863 MB/s | 654 MB/s | 75.8% of direct |
-| 16 connections, 64 KB page latency | p95 2.278 ms, p99 3.134 ms | p95 3.139 ms, p99 4.535 ms | 127 µs leshy CPU per page |
+| Sequential `GET /index.html` (2 KB), p50 | 0.069 ms | 0.179 ms | +0.110 ms |
+| Sequential `GET /index.html` (2 KB), p95 | 0.087 ms | 0.273 ms | +0.186 ms |
+| 16 connections, 2 KB page throughput | 22,548 rps | 18,021 rps | 79.9% of direct |
+| 16 connections, 2 KB page latency | p95 1.509 ms, p99 2.031 ms | p95 1.795 ms, p99 2.431 ms | 92 µs leshy CPU per request |
+| 16 connections, 2 KB page with optional switches on | 22,548 rps | 17,787 rps | about 79% of direct throughput; 94 µs CPU per request |
+| 16 connections, 64 KB page throughput | 730.53 MB/s | 560.05 MB/s | 76.7% of direct |
+| 16 connections, 64 KB page latency | p95 2.699 ms, p99 3.508 ms | p95 3.606 ms, p99 4.891 ms | 144 µs leshy CPU per page |
 
 The optional-switches pass sets `LESHY_BREADCRUMBS=true`, `LESHY_INJECT_LINKS=true`, `LESHY_TARPIT_MS=250`, `LESHY_DISRUPTION=true` and `LESHY_SHADOW_WRITES=true` while sending ordinary browser requests. The real route is still forwarded without artificial delay; tarpit and decoy work apply only to trap or flagged paths.
 
@@ -20,11 +20,11 @@ Resources:
 
 | Metric | Value |
 | --- | --- |
-| GNU release binary, stripped | 1,673,752 bytes (1.67 MB) |
-| Static PIE musl release binary, stripped | 1,811,304 bytes (1.81 MB) |
+| GNU release binary, stripped | 1,746,800 bytes (1.75 MB) |
+| Static PIE musl release binary, stripped | 1,880,968 bytes (1.88 MB) |
 | RSS at startup | 1,380 KB (1.4 MB) |
 | RSS steady state after 16-connection load | about 6.4 MB |
-| Peak RSS during benchmark | 8,716 KB (8.7 MB) |
+| Peak RSS during benchmark | 8,424 KB (8.4 MB) |
 | RSS growth on a second 1.5 second load | 0 KB |
 | Worker threads | 5 (main plus 4 Tokio workers) |
 

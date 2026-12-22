@@ -340,4 +340,55 @@ status=$(request su_hook -H "X-Forwarded-For: 203.0.113.80" "http://127.0.0.1:$S
 expect_eq "$status" 401 "reserved prefix hook stays local under shadow upstream"
 pass "shadow upstream receives flagged clients while reserved hooks stay local"
 
+ROUTE_PORT=$(free_port)
+start_leshy route "$ROUTE_PORT" LESHY_APP_PATHS='/api/users/{id},/index.html' LESHY_DECOY_WHEN=always >/dev/null
+ROUTE_BASE="http://127.0.0.1:$ROUTE_PORT"
+status=$(request route_owned "$ROUTE_BASE/api/users/123")
+expect_eq "$status" 404 "route table owned template preserves upstream 404"
+expect_contains "not found" "$TMP/route_owned.body" "owned template returns upstream 404 body"
+status=$(request route_owned_ok "$ROUTE_BASE/index.html")
+expect_eq "$status" 200 "route table owned exact route status"
+expect_eq "$(cat "$TMP/route_owned_ok.body")" "$direct_body" "route table owned exact route body"
+status=$(request route_missing "$ROUTE_BASE/old/config.bak")
+expect_eq "$status" 200 "route table miss 404 becomes a decoy"
+expect_not_contains "not found" "$TMP/route_missing.body" "route table miss is not the upstream 404"
+rm -f "$TMP/up/dynamic.txt"
+status=$(request route_dynamic_missing "$ROUTE_BASE/dynamic.txt")
+expect_eq "$status" 200 "unmatched missing path first gets a decoy"
+printf 'DYNAMIC-OK\n' >"$TMP/up/dynamic.txt"
+status=$(request route_dynamic_present "$ROUTE_BASE/dynamic.txt")
+expect_eq "$status" 200 "unmatched new path status"
+expect_contains "DYNAMIC-OK" "$TMP/route_dynamic_present.body" "unmatched 200 is proxied unchanged"
+rm -f "$TMP/up/dynamic.txt"
+status=$(request route_dynamic_missing_again "$ROUTE_BASE/dynamic.txt")
+expect_eq "$status" 200 "unmatched path returning 404 again is trapped"
+expect_not_contains "DYNAMIC-OK" "$TMP/route_dynamic_missing_again.body" "removed dynamic path is not cached as 200 or 404"
+pass "route ownership preserves owned 404s and checks unmatched paths live without caching"
+
+OPENAPI_PORT=$(free_port)
+mkdir -p "$TMP/openapi"
+printf '{"openapi":"3.0.0","paths":{"/api/orders/{id}":{},"/internal-only-route/{id}":{}}}' >"$TMP/openapi/openapi.json"
+python3 -I -m http.server "$OPENAPI_PORT" --bind 127.0.0.1 --directory "$TMP/openapi" >"$TMP/openapi.log" 2>&1 &
+PIDS+=("$!")
+wait_port "$OPENAPI_PORT"
+OPENAPI_LESHY_PORT=$(free_port)
+start_leshy openapi "$OPENAPI_LESHY_PORT" LESHY_APP_PATHS=/index.html LESHY_OPENAPI_URL="http://127.0.0.1:$OPENAPI_PORT/openapi.json" LESHY_OPENAPI_REFRESH_SECS=1 >/dev/null
+OPENAPI_BASE="http://127.0.0.1:$OPENAPI_LESHY_PORT"
+loaded=0
+for i in $(seq 1 40); do
+  status=$(request openapi_order "$OPENAPI_BASE/api/orders/42")
+  if [[ "$status" == "404" ]]; then
+    loaded=1
+    break
+  fi
+  sleep 0.1
+done
+[[ "$loaded" == "1" ]] || fail "OpenAPI route table did not load from the separate port"
+expect_contains "not found" "$TMP/openapi_order.body" "OpenAPI template preserves upstream 404"
+status=$(request openapi_public "$OPENAPI_BASE/openapi.json")
+expect_eq "$status" 200 "public OpenAPI path gets a decoy"
+expect_not_contains "internal-only-route" "$TMP/openapi_public.body" "internal OpenAPI document is not exposed"
+expect_not_contains "api/orders/{id}" "$TMP/openapi_public.body" "internal OpenAPI paths are not exposed"
+pass "separate OpenAPI source populates route templates privately"
+
 echo "verify: all checks passed"

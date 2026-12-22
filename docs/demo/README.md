@@ -5,9 +5,9 @@
 The recording runs the release binary between a real local upstream app and an attacking client:
 
 - Left: `./docs/demo/agent.sh` reads `/contact`, then probes `/.env`, `/.git/config`, the hook manifest and `/_internal/admin`, and posts three submissions. Every probe gets a plausible watermarked response, the admin key from the fake `.env` is accepted, and the write shadow returns three fake 201 confirmations.
-- Right: the upstream access log only records the real `GET /contact` request. The decoy probes, hook calls and shadowed writes never reach the app.
+- Right: the upstream access log records the real `GET /contact` request and the 404 responses for candidate trap paths that leshy checks upstream first. Shadowed writes never reach the app, and the app's 404s are replaced by decoys.
 
-The demo sets `LESHY_DECOY_WHEN=always`, `LESHY_SHADOW_WRITES=true`, `LESHY_PROTECTED_WRITES=/api/submissions`, `LESHY_FORM_ROUTES=/contact` and `LESHY_TRUSTED_PROXY_HOPS=1` so the local client sends `X-Forwarded-For: 203.0.113.10` like traffic behind a load balancer. Default `not-found` mode forwards a probe to the app first and replaces its 404, which is why the demo opts into `always` to keep trap paths local.
+The demo sets `LESHY_APP_PATHS=/contact,/api/submissions`, `LESHY_DECOY_WHEN=always`, `LESHY_SHADOW_WRITES=true`, `LESHY_PROTECTED_WRITES=/api/submissions`, `LESHY_FORM_ROUTES=/contact` and `LESHY_TRUSTED_PROXY_HOPS=1` so the local client sends `X-Forwarded-For: 203.0.113.10` like traffic behind a load balancer. `/contact` and `/api/submissions` are upstream-owned routes; every other probe is still forwarded upstream first, and only the upstream 404 is turned into a decoy. `LESHY_DECOY_WHEN=always` widens 404 eligibility for unmatched paths but never shadows the real route.
 
 ## Reproduce
 

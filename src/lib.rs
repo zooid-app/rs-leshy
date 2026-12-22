@@ -10,6 +10,7 @@ pub mod maze;
 pub mod proxy;
 pub mod render;
 pub mod reply;
+pub mod routes;
 pub mod secret;
 pub mod slowdown;
 pub mod telemetry;

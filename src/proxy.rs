@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,7 @@ use crate::config::{Config, Mode, normalize_ip};
 use crate::flags::{ActorClass, Detection};
 use crate::render::{self, RequestView};
 use crate::reply::Reply;
+use crate::routes::{self, RouteStatus, RouteTable};
 use crate::secret;
 use crate::telemetry::{self, Event, EventKind, Metrics};
 use crate::trap::Trap;
@@ -42,6 +43,7 @@ enum BodyKind {
     Empty,
     Full(Full<Bytes>),
     Incoming(TimedBody),
+    Prefixed(PrefixedBody),
     Trickle(TrickleBody),
 }
 
@@ -62,6 +64,7 @@ impl HttpBody for ProxyBody {
                 Poll::Pending => Poll::Pending,
             },
             BodyKind::Incoming(body) => Pin::new(body).poll_frame(cx),
+            BodyKind::Prefixed(body) => Pin::new(body).poll_frame(cx),
             BodyKind::Trickle(body) => Pin::new(body).poll_frame(cx),
         }
     }
@@ -71,6 +74,7 @@ impl HttpBody for ProxyBody {
             BodyKind::Empty => true,
             BodyKind::Full(body) => body.is_end_stream(),
             BodyKind::Incoming(body) => body.is_end_stream(),
+            BodyKind::Prefixed(body) => body.is_end_stream(),
             BodyKind::Trickle(_) => false,
         }
     }
@@ -80,6 +84,7 @@ impl HttpBody for ProxyBody {
             BodyKind::Empty => SizeHint::with_exact(0),
             BodyKind::Full(body) => body.size_hint(),
             BodyKind::Incoming(body) => body.size_hint(),
+            BodyKind::Prefixed(body) => body.size_hint(),
             BodyKind::Trickle(_) => SizeHint::default(),
         }
     }
@@ -91,6 +96,43 @@ const MAX_TRAP_BODY: usize = 16 * 1024;
 const MAX_HTML_INJECT: usize = 64 * 1024;
 const TARPIT_RAMP_DEPTH: u64 = 8;
 
+struct RouteSnapshot {
+    table: Arc<RouteTable>,
+    authoritative: bool,
+}
+
+struct RouteState {
+    app_patterns: Vec<String>,
+    snapshot: Arc<RouteSnapshot>,
+}
+
+impl RouteState {
+    fn new(app_patterns: Vec<String>) -> Self {
+        let table = RouteTable::from_raws(app_patterns.iter()).unwrap_or_default();
+        let authoritative = !table.is_empty();
+        Self {
+            app_patterns,
+            snapshot: Arc::new(RouteSnapshot {
+                table: Arc::new(table),
+                authoritative,
+            }),
+        }
+    }
+
+    fn install_openapi(&mut self, paths: &[String]) -> bool {
+        let Some(table) = RouteTable::from_raws(self.app_patterns.iter().chain(paths.iter()))
+        else {
+            return false;
+        };
+        let authoritative = !self.app_patterns.is_empty() || !paths.is_empty();
+        self.snapshot = Arc::new(RouteSnapshot {
+            table: Arc::new(table),
+            authoritative,
+        });
+        true
+    }
+}
+
 pub struct Runtime {
     config: Arc<Config>,
     key: Arc<Vec<u8>>,
@@ -99,6 +141,7 @@ pub struct Runtime {
     requests: AtomicU64,
     delayed: Arc<AtomicUsize>,
     security_headers: Mutex<Vec<(String, String)>>,
+    routes: RwLock<RouteState>,
     client: UpstreamClient,
 }
 
@@ -118,6 +161,7 @@ fn security_header_name(name: &str) -> Option<&'static str> {
 impl Runtime {
     pub fn new(config: Config, key: Vec<u8>, metrics: Arc<Metrics>) -> Self {
         let detection = Detection::new(config.flag_ttl, config.flag_capacity);
+        let routes = RwLock::new(RouteState::new(config.app_paths.clone()));
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
         connector.enforce_http(true);
@@ -130,8 +174,40 @@ impl Runtime {
             requests: AtomicU64::new(0),
             delayed: Arc::new(AtomicUsize::new(0)),
             security_headers: Mutex::new(Vec::new()),
+            routes,
             client,
         }
+    }
+
+    fn route_snapshot(&self) -> Arc<RouteSnapshot> {
+        let state = self
+            .routes
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(&state.snapshot)
+    }
+
+    fn route_status(&self, path: &str) -> RouteStatus {
+        if self.config.app_paths.is_empty() && self.config.openapi_url.is_none() {
+            return RouteStatus::Untracked;
+        }
+        let snapshot = self.route_snapshot();
+        if !snapshot.authoritative {
+            return RouteStatus::Untracked;
+        }
+        if snapshot.table.matches(path) {
+            RouteStatus::Owned
+        } else {
+            RouteStatus::Missing
+        }
+    }
+
+    fn install_openapi_paths(&self, paths: &[String]) -> bool {
+        let mut state = self
+            .routes
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.install_openapi(paths)
     }
 
     fn detection(&self) -> MutexGuard<'_, Detection> {
@@ -378,6 +454,77 @@ impl HttpBody for TimedBody {
 
     fn size_hint(&self) -> SizeHint {
         self.inner.size_hint()
+    }
+}
+
+struct PrefixedBody {
+    prefix: Bytes,
+    overflow: Bytes,
+    inner: Option<TimedBody>,
+}
+
+impl HttpBody for PrefixedBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let this = self.get_mut();
+        if !this.prefix.is_empty() {
+            let chunk = std::mem::take(&mut this.prefix);
+            return Poll::Ready(Some(Ok(Frame::data(chunk))));
+        }
+        if !this.overflow.is_empty() {
+            let chunk = std::mem::take(&mut this.overflow);
+            return Poll::Ready(Some(Ok(Frame::data(chunk))));
+        }
+        match this.inner.as_mut() {
+            Some(inner) => Pin::new(inner).poll_frame(cx),
+            None => Poll::Ready(None),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.prefix.is_empty()
+            && self.overflow.is_empty()
+            && self.inner.as_ref().is_none_or(TimedBody::is_end_stream)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::default()
+    }
+}
+
+fn prefixed_body(
+    prefix: Bytes,
+    overflow: Bytes,
+    incoming: Option<Incoming>,
+    idle: Duration,
+) -> ProxyBody {
+    ProxyBody(BodyKind::Prefixed(PrefixedBody {
+        prefix,
+        overflow,
+        inner: incoming.map(|body| TimedBody::new(body, idle)),
+    }))
+}
+
+fn forward_body(state: &FlowState, incoming: Option<Incoming>, idle: Duration) -> ProxyBody {
+    if let Some(bytes) = state.body_override.clone() {
+        return full_body(bytes);
+    }
+    if state.body_prefix.is_some() || state.body_overflow.is_some() {
+        return prefixed_body(
+            state.body_prefix.clone().unwrap_or_default(),
+            state.body_overflow.clone().unwrap_or_default(),
+            incoming,
+            idle,
+        );
+    }
+    match incoming {
+        Some(body) if !body.is_end_stream() => wrap_incoming(body, idle),
+        Some(_) | None => empty_body(),
     }
 }
 
@@ -690,9 +837,12 @@ struct FlowState {
     allowed: bool,
     flagged: bool,
     trap: Option<Trap>,
+    route_status: RouteStatus,
     signals: Vec<&'static str>,
     body_text: String,
     body_override: Option<Bytes>,
+    body_prefix: Option<Bytes>,
+    body_overflow: Option<Bytes>,
     replay_ids: Vec<String>,
     decision: Decision,
     path_listed_protected: bool,
@@ -704,9 +854,12 @@ impl FlowState {
             allowed: false,
             flagged: false,
             trap: None,
+            route_status: RouteStatus::Untracked,
             signals: Vec::new(),
             body_text: String::new(),
             body_override: None,
+            body_prefix: None,
+            body_overflow: None,
             replay_ids: Vec::new(),
             decision: Decision {
                 action: Action::Forward,
@@ -940,6 +1093,7 @@ async fn prepare_flow(
     state.allowed = base.allowed;
     state.flagged = base.flagged;
     state.trap = base.trap;
+    state.route_status = base.route_status;
     if !base.allowed {
         populate_signals(&base.meta, base.trap, &mut state.signals);
     }
@@ -956,7 +1110,16 @@ async fn prepare_flow(
                     state.body_override = Some(bytes);
                     BodyProblem::None
                 }
-                BodyRead::TooLarge => BodyProblem::TooLarge,
+                BodyRead::TooLarge {
+                    prefix,
+                    overflow,
+                    rest,
+                } => {
+                    state.body_prefix = (!prefix.is_empty()).then_some(prefix);
+                    state.body_overflow = (!overflow.is_empty()).then_some(overflow);
+                    incoming = Some(rest);
+                    BodyProblem::None
+                }
                 BodyRead::TimedOut => BodyProblem::TimedOut,
                 BodyRead::Failed => BodyProblem::Failed,
             };
@@ -994,6 +1157,7 @@ struct Base {
     meta: RequestMeta,
     allowed: bool,
     trap: Option<Trap>,
+    route_status: RouteStatus,
     decoy_host: bool,
     stored_class: Option<ActorClass>,
     flagged: bool,
@@ -1033,11 +1197,6 @@ async fn handle(
         base.meta.headers = headers_snapshot(&original_headers);
     }
     match body_problem {
-        BodyProblem::TooLarge => {
-            let overflow_trap = state.trap.unwrap_or(Trap::Fallback);
-            runtime.metrics.inc_local();
-            return serve_local(&runtime, &base.meta, &mut state, overflow_trap, now).await;
-        }
         BodyProblem::TimedOut => {
             return reply_response(Reply::text(408, "Request Timeout\n"));
         }
@@ -1121,7 +1280,12 @@ fn inspect_request(
         &path,
         allow_token_matches(&runtime.config, req.headers()),
     );
-    let trap = verdict::match_trap(&runtime.config, &path);
+    let route_status = runtime.route_status(&path);
+    let trap = if route_status == RouteStatus::Owned {
+        None
+    } else {
+        verdict::match_trap(&runtime.config, &path)
+    };
     let decoy_host = verdict::is_decoy_host(&runtime.config, host_text);
     let observation = if allowed {
         None
@@ -1173,6 +1337,7 @@ fn inspect_request(
         meta,
         allowed,
         trap,
+        route_status,
         decoy_host,
         stored_class,
         flagged,
@@ -1259,6 +1424,7 @@ fn decide_for(
         flagged_class,
         allowed: state.allowed,
         trap: state.trap,
+        route_status: state.route_status,
         decoy_host,
     };
     verdict::decide(&verdict_ctx)
@@ -1460,13 +1626,7 @@ async fn forward_shadow(
     let Some(uri) = upstream_uri(&shadow, path_and_query) else {
         return bad_gateway();
     };
-    let body = match state.body_override.clone() {
-        Some(bytes) => full_body(bytes),
-        None => match incoming {
-            Some(body) => wrap_incoming(body, runtime.config.idle_timeout),
-            None => empty_body(),
-        },
-    };
+    let body = forward_body(state, incoming, runtime.config.idle_timeout);
     match send_upstream(runtime, &conn.method, uri, headers, body).await {
         Ok(response) => {
             let (parts, upstream_body) = response.into_parts();
@@ -1507,6 +1667,65 @@ async fn send_upstream(
     }
 }
 
+async fn fetch_openapi_paths(runtime: &Runtime, url: &str) -> Option<Vec<String>> {
+    let uri: Uri = url.parse().ok()?;
+    let mut headers = HeaderMap::new();
+    headers.insert("accept", HeaderValue::from_static("application/json"));
+    let response = send_upstream(runtime, &Method::GET, uri, headers, empty_body())
+        .await
+        .ok()?;
+    if response.status() != StatusCode::OK {
+        return None;
+    }
+    let mut body = response.into_body();
+    let collect = async {
+        let mut buf = BytesMut::new();
+        loop {
+            match body.frame().await {
+                None => break,
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        if buf.len().saturating_add(data.len()) > routes::MAX_OPENAPI_BYTES {
+                            return None;
+                        }
+                        buf.extend_from_slice(&data);
+                    }
+                }
+                Some(Err(_)) => return None,
+            }
+        }
+        Some(buf.freeze())
+    };
+    let bytes = tokio::time::timeout(runtime.config.request_timeout, collect)
+        .await
+        .ok()
+        .flatten()?;
+    routes::extract_openapi_paths(&bytes)
+}
+
+async fn refresh_openapi(runtime: &Runtime, url: &str) -> bool {
+    let Some(paths) = fetch_openapi_paths(runtime, url).await else {
+        return false;
+    };
+    runtime.install_openapi_paths(&paths)
+}
+
+async fn openapi_refresh_loop(runtime: Arc<Runtime>, url: String) {
+    let mut warned = false;
+    loop {
+        let loaded = refresh_openapi(&runtime, &url).await;
+        if loaded {
+            warned = false;
+        } else if !warned {
+            eprintln!(
+                "warning: failed to refresh LESHY_OPENAPI_URL; keeping the previous route table"
+            );
+            warned = true;
+        }
+        tokio::time::sleep(runtime.config.openapi_refresh).await;
+    }
+}
+
 async fn forward_real(
     conn: &ConnectionParams,
     input: ForwardInput,
@@ -1530,16 +1749,16 @@ async fn forward_real(
         return reply_response(Reply::text(400, "bad request\n"));
     };
     let headers = sanitize_request_headers(original, false, conn.peer, meta.host());
-    let body = match state.body_override.clone() {
-        Some(bytes) => full_body(bytes),
-        None => match incoming {
-            Some(body) if !body.is_end_stream() => wrap_incoming(body, runtime.config.idle_timeout),
-            Some(_) | None => empty_body(),
-        },
-    };
+    let body = forward_body(state, incoming, runtime.config.idle_timeout);
     let upstream = match send_upstream(runtime, &conn.method, uri, headers, body).await {
         Ok(response) => response,
         Err(error) => {
+            if runtime.config.mode != Mode::Report
+                && let Some(trap) = state.decision.decoy_on_not_found
+            {
+                runtime.metrics.inc_decoy();
+                return serve_local(runtime, meta, state, trap, now).await;
+            }
             if error
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
@@ -1563,6 +1782,7 @@ async fn finish_forward(
 ) -> Response<ProxyBody> {
     if upstream.status() == StatusCode::NOT_FOUND {
         let fake_error = state.decision.decoy_on_not_found.is_none()
+            && state.route_status != RouteStatus::Owned
             && !state.allowed
             && runtime.config.mode != Mode::Report
             && !runtime.config.disabled_traps.contains(&Trap::FakeErrors)
@@ -1573,7 +1793,10 @@ async fn finish_forward(
             .decoy_on_not_found
             .or_else(|| fake_error.then_some(Trap::FakeErrors));
         if let Some(trap) = swap {
-            if !state.allowed && state.signals.is_empty() {
+            if !state.allowed
+                && state.route_status != RouteStatus::Owned
+                && state.signals.is_empty()
+            {
                 count_not_found(runtime, meta, state, now);
             }
             if state.flagged && runtime.config.mode == Mode::Block {
@@ -1582,7 +1805,7 @@ async fn finish_forward(
             runtime.metrics.inc_decoy();
             return serve_local(runtime, meta, state, trap, now).await;
         }
-        if !state.allowed && state.signals.is_empty() {
+        if !state.allowed && state.route_status != RouteStatus::Owned && state.signals.is_empty() {
             count_not_found(runtime, meta, state, now);
             if state.flagged && runtime.config.mode == Mode::Block {
                 return block_response(runtime, meta);
@@ -1794,7 +2017,11 @@ fn add_breadcrumb(config: &Config, headers: &mut HeaderMap) {
 
 enum BodyRead {
     Complete(Bytes),
-    TooLarge,
+    TooLarge {
+        prefix: Bytes,
+        overflow: Bytes,
+        rest: Incoming,
+    },
     TimedOut,
     Failed,
 }
@@ -1802,7 +2029,6 @@ enum BodyRead {
 #[derive(Clone, Copy)]
 enum BodyProblem {
     None,
-    TooLarge,
     TimedOut,
     Failed,
 }
@@ -1817,7 +2043,11 @@ async fn read_body_bounded(mut body: Incoming, limit: usize, idle: Duration) -> 
                 if let Ok(data) = frame.into_data() {
                     let next = buf.len().saturating_add(data.len());
                     if next > limit {
-                        return BodyRead::TooLarge;
+                        return BodyRead::TooLarge {
+                            prefix: buf.freeze(),
+                            overflow: data,
+                            rest: body,
+                        };
                     }
                     buf.extend_from_slice(&data);
                 }
@@ -1963,6 +2193,12 @@ where
 pub async fn run(config: Config, key: Vec<u8>, metrics: Arc<Metrics>) -> std::io::Result<()> {
     let runtime = Arc::new(Runtime::new(config, key, metrics));
     let listener = TcpListener::bind(runtime.config.listen).await?;
+    if let Some(url) = runtime.config.openapi_url.clone() {
+        let refresh_runtime = Arc::clone(&runtime);
+        tokio::spawn(async move {
+            openapi_refresh_loop(refresh_runtime, url).await;
+        });
+    }
     let shutdown = shutdown_signal();
     let semaphore = Arc::new(Semaphore::new(runtime.config.max_connections));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

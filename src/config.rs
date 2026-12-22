@@ -5,6 +5,7 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
+use crate::routes;
 use crate::trap::Trap;
 
 const PREFIX: &str = "LESHY_";
@@ -181,6 +182,9 @@ pub struct Config {
     pub actions: Actions,
     pub public_url: Option<String>,
     pub prefix: String,
+    pub app_paths: Vec<String>,
+    pub openapi_url: Option<String>,
+    pub openapi_refresh: Duration,
     pub protected_writes: Vec<String>,
     pub form_routes: Vec<String>,
     pub sequences: Vec<Sequence>,
@@ -243,6 +247,9 @@ impl Config {
             actions: Actions::default(),
             public_url: None,
             prefix: "/_internal".to_owned(),
+            app_paths: Vec::new(),
+            openapi_url: None,
+            openapi_refresh: Duration::from_secs(60),
             protected_writes: Vec::new(),
             form_routes: Vec::new(),
             sequences: Vec::new(),
@@ -264,6 +271,7 @@ impl Config {
             || self.set_limits(name, value)?
             || self.set_detection(name, value)?
             || self.set_deception(name, value)?
+            || self.set_routes(name, value)?
             || self.set_writes(name, value)?
             || self.set_secrets(name, value)?;
         if handled {
@@ -411,6 +419,28 @@ impl Config {
         Ok(true)
     }
 
+    fn set_routes(&mut self, name: &str, value: &str) -> Result<bool, ConfigError> {
+        match name {
+            "LESHY_APP_PATHS" => {
+                self.app_paths =
+                    parse_value(name, value, "comma separated path patterns", route_patterns)?;
+            }
+            "LESHY_OPENAPI_URL" => {
+                self.openapi_url = Some(parse_value(
+                    name,
+                    value,
+                    "an absolute http:// URL",
+                    openapi_url,
+                )?);
+            }
+            "LESHY_OPENAPI_REFRESH_SECS" => {
+                self.openapi_refresh = parse_value(name, value, "seconds > 0", seconds)?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
     fn set_writes(&mut self, name: &str, value: &str) -> Result<bool, ConfigError> {
         match name {
             "LESHY_SHADOW_WRITES" => {
@@ -535,6 +565,38 @@ fn cidrs(value: &str) -> Option<Vec<Cidr>> {
         .filter(|part| !part.is_empty())
         .map(Cidr::parse)
         .collect()
+}
+
+fn route_patterns(value: &str) -> Option<Vec<String>> {
+    let list: Vec<String> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if list.len() > routes::MAX_PATTERNS {
+        return None;
+    }
+    list.iter()
+        .all(|pattern| routes::parse_pattern(pattern).is_some())
+        .then_some(list)
+}
+
+fn openapi_url(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.contains(['@', '?', '#'])
+    {
+        return None;
+    }
+    let uri: http::Uri = trimmed.parse().ok()?;
+    (uri.scheme_str() == Some("http")
+        && uri.authority().is_some()
+        && uri.host().is_some()
+        && uri.path().starts_with('/'))
+    .then(|| trimmed.to_owned())
 }
 
 fn paths(value: &str) -> Option<Vec<String>> {
@@ -747,6 +809,22 @@ mod tests {
     }
 
     #[test]
+    fn route_ownership_settings_parse() {
+        let config = load(&[
+            ("LESHY_APP_PATHS", "/api/users/{id}, /static/*"),
+            ("LESHY_OPENAPI_URL", "http://127.0.0.1:9001/openapi.json"),
+            ("LESHY_OPENAPI_REFRESH_SECS", "30"),
+        ])
+        .unwrap();
+        assert_eq!(config.app_paths, vec!["/api/users/{id}", "/static/*"]);
+        assert_eq!(
+            config.openapi_url.as_deref(),
+            Some("http://127.0.0.1:9001/openapi.json")
+        );
+        assert_eq!(config.openapi_refresh, Duration::from_secs(30));
+    }
+
+    #[test]
     fn write_and_routing_settings_parse() {
         let config = load(&[
             ("LESHY_SHADOW_WRITES", "true"),
@@ -793,6 +871,18 @@ mod tests {
             ("LESHY_PREFIX", "/"),
             ("LESHY_SHADOW_UPSTREAM", "https://shadow:1"),
             ("LESHY_SEQUENCES", "/a>/b:0"),
+            ("LESHY_APP_PATHS", "relative"),
+            ("LESHY_APP_PATHS", "/api/{id"),
+            ("LESHY_OPENAPI_URL", "https://docs.internal/openapi.json"),
+            (
+                "LESHY_OPENAPI_URL",
+                "http://user@docs.internal/openapi.json",
+            ),
+            (
+                "LESHY_OPENAPI_URL",
+                "http://docs.internal/openapi.json?token=1",
+            ),
+            ("LESHY_OPENAPI_REFRESH_SECS", "0"),
         ] {
             assert!(
                 matches!(load(&[(name, value)]), Err(ConfigError::Invalid { .. })),
