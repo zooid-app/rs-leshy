@@ -64,3 +64,7 @@ Rules for people and agents are in [`AGENTS.md`](AGENTS.md).
 - [Cloudflare AI Labyrinth](https://blog.cloudflare.com/ai-labyrinth/): hidden links into a maze of generated pages
 - [Nepenthes](https://zadzmo.org/code/nepenthes/) and [Iocaine](https://docs.rs/crate/iocaine/latest): tarpits for crawlers that ignore the rules
 - [Canarytokens](https://canarytokens.org) by Thinkst: a secret that tells you when it is used
+
+## License
+
+[MIT](LICENSE)

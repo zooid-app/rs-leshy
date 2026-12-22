@@ -50,5 +50,4 @@ No software stays safe for 100 years untouched. What this design buys is few thi
 
 ## Open Questions
 
-- Licence.
 - Should WebSocket upgrades be passed through behind an opt-in? Many apps need it before they can put leshy in front.

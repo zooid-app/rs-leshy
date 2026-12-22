@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 description = "A tiny deception reverse proxy that walks attacking agents in circles"
+license = "MIT"
 publish = false
 
 [[bin]]
