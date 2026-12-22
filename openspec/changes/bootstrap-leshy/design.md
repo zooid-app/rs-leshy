@@ -14,6 +14,8 @@ leshy sits between a load balancer (or the internet, behind something that termi
 
 **HTTP/1.1, plain text, both sides.** TLS is the largest and fastest moving dependency a proxy can carry. Load balancers, ingresses and cloud run platforms already terminate it.
 
+**WebSockets pass through, always.** A tunnel opens only when the upstream answers 101, so there is no switch. Only `Upgrade: websocket` is forwarded, because forwarding others (`h2c`) lets a client tunnel requests past the proxy. Frames are copied, not parsed.
+
 **Traps are compiled in.** No rule files and no templates, so there is no parser for them and nothing to misconfigure into code execution. Operators can only disable traps. Cost: adding a trap needs a release, and a public catalog can be fingerprinted.
 
 **Decoys replace upstream 404s by default.** Taken from Aikido Sidequest. A real route is never shadowed. Cost: the upstream sees the probe, and an app that answers 200 to every path needs `LESHY_DECOY_WHEN=always`.
@@ -36,6 +38,8 @@ leshy sits between a load balancer (or the internet, behind something that termi
 
 The public port parses HTTP/1.1 (hyper) and compares paths and header values. Bounded by header size, connection count and deadlines. No outbound connection except the upstream. `unsafe` is forbidden in our code; tokio and hyper contain it.
 
+An open WebSocket is an uninspected byte stream to the upstream. It counts against the connection limit and closes after the idle timeout with no bytes in either direction.
+
 No software stays safe for 100 years untouched. What this design buys is few things that can go wrong: a later advisory in hyper or tokio still needs a rebuild.
 
 ## Risks / Trade-offs
@@ -44,10 +48,8 @@ No software stays safe for 100 years untouched. What this design buys is few thi
 - [A malicious page makes a victim's browser fetch `/.env` and gets them blocked] → cross-site browser requests never flag.
 - [Shared NAT address blocked] → blocking is opt in, expires, and `report` exists to measure first.
 - [Attacker floods the flag table from many addresses] → fixed capacity, oldest evicted; detection still logs.
+- [A secret replayed inside a WebSocket frame, or a client flagged while its tunnel is open] → accepted: only the handshake is checked, and open tunnels are not cut.
+- [A quiet WebSocket is closed by the idle timeout] → applications ping, or the operator raises `LESHY_IDLE_TIMEOUT_MS`.
 - [A capable agent recognises the decoys] → accepted; a replayed secret is still caught.
 - [A fake secret used directly against a third party is never seen] → accepted; only replays through leshy are detected.
 - [A legitimate crawler or scanner touches a trap] → a trap hit is a signal, not proof of an AI agent; `report` first.
-
-## Open Questions
-
-- Should WebSocket upgrades be passed through behind an opt-in? Many apps need it before they can put leshy in front.

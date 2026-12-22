@@ -14,6 +14,8 @@ internet ─▶ load balancer (TLS) ─▶ leshy :8080 ─▶ your app
 LESHY_UPSTREAM=http://127.0.0.1:3000 leshy
 ```
 
+WebSockets pass through when your app accepts the upgrade. Only the handshake is checked, not the messages.
+
 ## Principles
 
 - One binary. No database, no third party, no dashboard, no admin API.
@@ -36,7 +38,7 @@ This cannot make any software safe forever. It keeps the list of things that can
 | `LESHY_TRUSTED_PROXY_HOPS` | `0` | proxies in front that append to `X-Forwarded-For`; set this behind a load balancer |
 | `LESHY_REQUEST_TIMEOUT_MS` | `30000` | wait for the app's response headers |
 | `LESHY_HEADER_TIMEOUT_MS` | `10000` | wait for the client's request headers |
-| `LESHY_IDLE_TIMEOUT_MS` | `60000` | longest silence inside a body |
+| `LESHY_IDLE_TIMEOUT_MS` | `60000` | longest silence inside a body or WebSocket |
 | `LESHY_MAX_CONNECTIONS` | `1024` | concurrent client connections |
 | `LESHY_MAX_HEADER_BYTES` | `16384` | request header limit, at least 8192 |
 | `LESHY_FLAG_TTL_SECS` | `3600` | how long a client stays flagged |

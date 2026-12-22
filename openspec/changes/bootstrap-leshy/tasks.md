@@ -9,6 +9,7 @@
 - [ ] 2.1 Forward HTTP/1.1 with hyper: header hygiene, streaming, graceful shutdown on SIGTERM
 - [ ] 2.2 Timeouts and limits, with tests against a slow and a hostile client and upstream
 - [ ] 2.3 Client address from the peer and trusted hops
+- [ ] 2.4 WebSocket pass-through, with tests for a refused handshake and an `h2c` upgrade
 
 ## 3. Deception
 

@@ -28,3 +28,22 @@ The system SHALL enforce the header timeout, the body idle timeout, the maximum 
 #### Scenario: Stalled headers
 - **WHEN** a client does not finish its headers within the header timeout
 - **THEN** the connection is closed
+
+### Requirement: WebSockets pass through
+The system SHALL forward a `websocket` upgrade request to the upstream and copy bytes in both directions only after the upstream answers 101. It SHALL NOT forward any other upgrade.
+
+#### Scenario: Upstream accepts
+- **WHEN** the upstream answers 101 to a WebSocket handshake
+- **THEN** the client receives 101 and messages flow both ways
+
+#### Scenario: Upstream refuses
+- **WHEN** the upstream answers a WebSocket handshake with any other status
+- **THEN** the client receives that response and no tunnel is opened
+
+#### Scenario: Another protocol
+- **WHEN** a request asks to upgrade to `h2c`
+- **THEN** the upstream receives the request without the upgrade headers
+
+#### Scenario: Silent tunnel
+- **WHEN** no bytes cross a tunnel for the idle timeout
+- **THEN** both connections are closed

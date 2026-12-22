@@ -14,7 +14,7 @@ Autonomous agents now probe applications for secrets and weak routes. Blocking t
 
 ### New Capabilities
 
-- `reverse-proxy`: forwarding, timeouts and resource limits.
+- `reverse-proxy`: forwarding, WebSocket pass-through, timeouts and resource limits.
 - `configuration`: environment variables and startup validation.
 - `decoys`: the trap catalog and what each returns.
 - `fake-secrets`: minting and replay detection.
@@ -27,7 +27,7 @@ None.
 
 ## Out of scope
 
-TLS termination, HTTP/2 and gRPC, WebSocket upgrades, body inspection, HTML rewriting, rule languages, LLM calls, shared state between instances, admin API, dashboard, webhooks.
+TLS termination, HTTP/2 and gRPC, upgrades other than WebSocket, body inspection, HTML rewriting, rule languages, LLM calls, shared state between instances, admin API, dashboard, webhooks.
 
 ## Impact
 
