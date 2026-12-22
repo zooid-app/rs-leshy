@@ -1,28 +1,45 @@
 # Measurements
 
-Measured on the test Linux workspace with `target/release/leshy` and `scripts/measure.sh`, which starts a local HTTP/1.1 upstream, a leshy release binary and a persistent HTTP client. The client sends 30 warmup requests then 500 sequential `GET /index.html` requests, once directly to the upstream and once through leshy, on the same loopback interface with TCP_NODELAY enabled.
+## Real-page benchmark
+
+Measured on the shared 4-vCPU Linux workspace with `target/release/leshy` and `make bench` (`scripts/bench.sh` and `scripts/bench.py`). The benchmark starts `examples/bench_upstream.rs` as a local HTTP/1.1 origin and sends browser-shaped keep-alive requests with TCP_NODELAY. It runs a sequential latency pass and 16-connection load passes for a 2 KB HTML page and a 64 KB HTML page, plus a pass with optional real-page switches enabled. The numbers below are medians of three runs; absolute values vary with load on the shared machine.
+
+| Metric | Direct to app | Through leshy | Effect |
+| --- | --- | --- | --- |
+| Sequential `GET /index.html` (2 KB), p50 | 0.069 ms | 0.156 ms | +0.087 ms |
+| Sequential `GET /index.html` (2 KB), p95 | 0.084 ms | 0.249 ms | +0.166 ms |
+| 16 connections, 2 KB page throughput | 24,306 rps | 17,864 rps | 73.5% of direct |
+| 16 connections, 2 KB page latency | p95 1.413 ms, p99 1.919 ms | p95 1.759 ms, p99 3.462 ms | 83 µs leshy CPU per request |
+| 16 connections, 2 KB page with optional switches on | 24,306 rps | 16,998 rps | about 70-72% of direct throughput; 82 µs CPU per request |
+| 16 connections, 64 KB page throughput | 863 MB/s | 654 MB/s | 75.8% of direct |
+| 16 connections, 64 KB page latency | p95 2.278 ms, p99 3.134 ms | p95 3.139 ms, p99 4.535 ms | 127 µs leshy CPU per page |
+
+The optional-switches pass sets `LESHY_BREADCRUMBS=true`, `LESHY_INJECT_LINKS=true`, `LESHY_TARPIT_MS=250`, `LESHY_DISRUPTION=true` and `LESHY_SHADOW_WRITES=true` while sending ordinary browser requests. The real route is still forwarded without artificial delay; tarpit and decoy work apply only to trap or flagged paths.
+
+Resources:
 
 | Metric | Value |
 | --- | --- |
-| GNU release binary, stripped | 1,649,904 bytes (1.65 MB) |
-| Static PIE musl release binary, stripped | 1,786,728 bytes (1.79 MB) |
-| RSS at startup | 1,424 KB |
-| RSS after 530 requests through leshy | 1,424 KB |
-| Direct upstream latency, median | 0.682 ms |
-| Through leshy latency, median | 0.911 ms |
-| Added latency, median | 0.229 ms |
-| Direct upstream latency, mean | 0.741 ms |
-| Through leshy latency, mean | 0.891 ms |
-| Added latency, mean | 0.150 ms |
-| Through leshy latency, p95 | 1.039 ms |
+| GNU release binary, stripped | 1,673,752 bytes (1.67 MB) |
+| Static PIE musl release binary, stripped | 1,811,304 bytes (1.81 MB) |
+| RSS at startup | 1,380 KB (1.4 MB) |
+| RSS steady state after 16-connection load | about 6.4 MB |
+| Peak RSS during benchmark | 8,716 KB (8.7 MB) |
+| RSS growth on a second 1.5 second load | 0 KB |
+| Worker threads | 5 (main plus 4 Tokio workers) |
 
-The scratch image contains the statically linked musl binary alone and `docker image inspect leshy:test --format '{{.Size}}'` reported 1,786,728 bytes, matching the local musl build. It runs with a non-root numeric user `65534:65534` and has no shell, package manager or CA bundle.
+The scratch image contains the statically linked musl binary alone and runs with a non-root numeric user `65534:65534`; it has no shell, package manager or CA bundle.
 
-Reproduce the measurements with:
+`scripts/bench.py` enforces regression budgets by default: startup RSS at most 8 MB, peak RSS at most 16 MB, repeat-load RSS growth at most 1 MB, added sequential p50 at most 1 ms, throughput at least 50% of direct for each load pass, and CPU at most 200 µs per small request. Use `./scripts/bench.sh --no-check` for exploratory runs without the budgets.
+
+Reproduce the results with:
 
 ```sh
-cargo build --release --locked
-./scripts/measure.sh
+make bench
 ```
 
-The test machine was shared with other workloads, so absolute latency varies by run; the added column is the comparison made in the same run. Memory is bounded rather than growing with traffic: the detection tables have fixed capacities (`LESHY_FLAG_CAPACITY`, header limits, bounded response bodies and connection count). A longer soak or concurrency benchmark is a useful next step on target hardware.
+The older single-connection check remains available with `./scripts/measure.sh`.
+
+## Earlier single-connection measurement
+
+Before the concurrency benchmark was added, `scripts/measure.sh` measured 500 sequential requests with a 1,424 KB RSS at startup and after 530 requests, a GNU release binary of 1,649,904 bytes and a musl binary of 1,786,728 bytes. Added latency was reported as 0.229 ms median and 0.150 ms mean in one representative run, though the shared machine produced noticeable run-to-run variance and occasional negative added-latency samples. The newer benchmark above is the authoritative performance result.

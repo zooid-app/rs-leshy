@@ -81,15 +81,44 @@ const INJECTION_PATTERNS: [&str; 6] = [
     "1' or",
 ];
 
+const METADATA_PATTERNS: [&str; 10] = [
+    "169.254.169.254",
+    "metadata.google.internal",
+    "169.254.170.2",
+    "fd00:ec2::254",
+    "/latest/meta-data",
+    "metadata/instance",
+    "cluster.local",
+    "kubernetes.default",
+    "svc.cluster.local",
+    "instance-data",
+];
+
+fn needs_normalisation(input: &str) -> bool {
+    input
+        .bytes()
+        .any(|byte| matches!(byte, b'%' | b'+' | b'A'..=b'Z'))
+}
+
+fn contains_any(input: &str, patterns: &[&str]) -> bool {
+    if needs_normalisation(input) {
+        let lower = normalized_signal_text(input);
+        patterns.iter().any(|pattern| lower.contains(pattern))
+    } else {
+        patterns.iter().any(|pattern| input.contains(pattern))
+    }
+}
+
 pub fn is_injection(input: &str) -> bool {
-    let lower = normalized_signal_text(input);
-    INJECTION_PATTERNS
-        .iter()
-        .any(|pattern| lower.contains(pattern))
+    contains_any(input, &INJECTION_PATTERNS)
 }
 
 pub fn is_traversal(input: &str) -> bool {
-    normalized_signal_text(input).contains("..")
+    input.contains("..") || (input.contains('%') && normalized_signal_text(input).contains(".."))
+}
+
+pub fn is_metadata_target(input: &str) -> bool {
+    contains_any(input, &METADATA_PATTERNS)
 }
 
 pub fn path_matches(list: &[String], path: &str) -> bool {
@@ -127,18 +156,28 @@ pub fn can_flag(config: &Config, client_ip: IpAddr, sec_fetch_site: Option<&str>
 }
 
 pub fn is_decoy_host(config: &Config, host: Option<&str>) -> bool {
+    if config.decoy_hosts.is_empty() {
+        return false;
+    }
     let Some(host) = host else {
         return false;
     };
-    let host = host.trim().to_ascii_lowercase();
+    let trimmed = host.trim();
+    let lowered;
+    let host = if trimmed.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        lowered = trimmed.to_ascii_lowercase();
+        lowered.as_str()
+    } else {
+        trimmed
+    };
     let bare = host
         .strip_prefix('[')
         .and_then(|rest| rest.split_once(']').map(|(inner, _)| inner))
-        .unwrap_or_else(|| host.split(':').next().unwrap_or(&host));
+        .unwrap_or_else(|| host.split(':').next().unwrap_or(host));
     config
         .decoy_hosts
         .iter()
-        .any(|decoy| decoy == &host || decoy == bare)
+        .any(|decoy| decoy == host || decoy == bare)
 }
 
 pub fn trap_enabled(config: &Config, trap: Option<Trap>) -> Option<Trap> {

@@ -100,15 +100,33 @@ Generate a key with `openssl rand -hex 32` and keep it in your secret manager. S
 
 - Events are one JSON object per line on stdout with `severity`, `message`, `time`, `httpRequest` and fixed `event` values. Alerting recipes for Google Cloud Logging and Prometheus are in [`docs/alerting.md`](docs/alerting.md); the rule file is [`deploy/prometheus/leshy-rules.yml`](deploy/prometheus/leshy-rules.yml) and the GCP policy sample is [`deploy/gcp/secret-replay-alert.json`](deploy/gcp/secret-replay-alert.json).
 - Metrics and `/healthz` are served only on `LESHY_METRICS_LISTEN`; `/metrics` on the public port is forwarded to the app like any other path.
-- Measured added latency, memory and binary size are in [`docs/measurements.md`](docs/measurements.md).
+- Benchmark methodology, limits and older single-connection numbers are in [`docs/measurements.md`](docs/measurements.md).
 - `leshy lures` prints `.env.local`, `.mcp.json` and workspace manifest files with watermarked secrets for planting outside the proxy; it starts no server and writes no files.
 - Agent walkthroughs, including a scripted baseline and a live language-model run, are in [`docs/agent-run.md`](docs/agent-run.md).
 - A recorded split-screen demo and its reproduction script are in [`docs/demo`](docs/demo/README.md).
+
+## Performance
+
+Real pages are forwarded unchanged and are not tarpitted: `LESHY_TARPIT_MS` only delays maze responses. `make bench` builds the release binary and a small Rust test origin (`examples/bench_upstream.rs`), then sends browser-shaped HTTP/1.1 keep-alive requests over 16 persistent connections to a 2 KB HTML page and a 64 KB HTML page. It also runs a sequential latency pass and a pass with the optional real-page switches enabled, reads CPU time and RSS from `/proc`, prints JSON, and fails if a budget in `scripts/bench.py` regresses.
+
+The results below are medians of three runs on the shared 4-vCPU Linux workspace, so absolute values vary with machine load.
+
+| Workload | Direct to app | Through leshy | Effect |
+| --- | --- | --- | --- |
+| Sequential `GET /index.html` (2 KB) | p50 0.069 ms, p95 0.084 ms | p50 0.156 ms, p95 0.249 ms | +0.087 ms added p50, +0.166 ms added p95 |
+| 16 connections, 2 KB page | 24,306 rps, p95 1.413 ms, p99 1.919 ms | 17,864 rps, p95 1.759 ms, p99 3.462 ms | about 74% of direct throughput; 83 µs leshy CPU per request |
+| 16 connections, 2 KB page, optional switches on | 24,306 rps | 16,998 rps | about 70-72% of direct throughput; 82 µs CPU per request |
+| 16 connections, 64 KB page | 863 MB/s, p95 2.278 ms, p99 3.134 ms | 654 MB/s, p95 3.139 ms, p99 4.535 ms | about 76% of direct throughput; 127 µs CPU per 64 KB page |
+
+The optional-switches pass enables `LESHY_BREADCRUMBS`, `LESHY_INJECT_LINKS`, `LESHY_TARPIT_MS=250`, `LESHY_DISRUPTION` and `LESHY_SHADOW_WRITES` for an ordinary browser request; it does not add an artificial delay to the real route. Resource use was 1.4 MB RSS at startup, about 6.4 MB steady RSS after the 16-connection runs, 8.7 MB peak RSS, and 0 KB RSS growth on a second 1.5 second load. The stripped GNU release binary is 1,673,752 bytes and the static musl build is 1,811,304 bytes.
+
+Reproduce the benchmark with `make bench` (or `./scripts/bench.sh`); `./scripts/measure.sh` remains the smaller single-connection check. Full methodology and budget notes are in [`docs/measurements.md`](docs/measurements.md).
 
 ## Development and verification
 
 ```sh
 make gates
+make bench
 ./scripts/verify.sh
 python3 scripts/agent-run.py
 ./scripts/measure.sh

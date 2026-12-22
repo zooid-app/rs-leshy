@@ -91,13 +91,30 @@ pub fn is_private_or_loopback(ip: IpAddr) -> bool {
     }
 }
 
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    let Some(first) = needle.first() else {
+        return false;
+    };
+    haystack.windows(needle.len()).any(|window| {
+        window
+            .first()
+            .is_some_and(|byte| byte.eq_ignore_ascii_case(first))
+            && window.eq_ignore_ascii_case(needle)
+    })
+}
+
 pub fn suspicious_user_agent(user_agent: Option<&str>) -> bool {
     let Some(agent) = user_agent else {
         return false;
     };
-    let agent = agent.to_ascii_lowercase();
-
-    SUSPICIOUS_TOKENS.iter().any(|token| agent.contains(token))
+    SUSPICIOUS_TOKENS
+        .iter()
+        .any(|token| contains_ignore_ascii_case(agent, token))
 }
 
 fn ai_user_agent(agent: &str) -> bool {
@@ -118,15 +135,17 @@ fn ai_user_agent(agent: &str) -> bool {
         "agent",
         "crawler",
     ];
-    TOKENS.iter().any(|token| agent.contains(token))
+    TOKENS
+        .iter()
+        .any(|token| contains_ignore_ascii_case(agent, token))
 }
 
 fn browser_claim(agent: &str) -> bool {
-    agent.contains("mozilla")
-        || agent.contains("chrome")
-        || agent.contains("firefox")
-        || agent.contains("safari")
-        || agent.contains("edg/")
+    contains_ignore_ascii_case(agent, "mozilla")
+        || contains_ignore_ascii_case(agent, "chrome")
+        || contains_ignore_ascii_case(agent, "firefox")
+        || contains_ignore_ascii_case(agent, "safari")
+        || contains_ignore_ascii_case(agent, "edg/")
 }
 
 fn script_user_agent(agent: &str) -> bool {
@@ -148,7 +167,9 @@ fn script_user_agent(agent: &str) -> bool {
         "perl",
         "scrapy",
     ];
-    TOKENS.iter().any(|token| agent.contains(token))
+    TOKENS
+        .iter()
+        .any(|token| contains_ignore_ascii_case(agent, token))
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -186,11 +207,19 @@ impl Hints {
 }
 
 pub fn classify(user_agent: Option<&str>, hints: Hints) -> ActorClass {
+    classify_with_suspicious(user_agent, hints, suspicious_user_agent(user_agent))
+}
+
+pub fn classify_with_suspicious(
+    user_agent: Option<&str>,
+    hints: Hints,
+    suspicious: bool,
+) -> ActorClass {
     let has_browser_hints = hints.has(Hints::BROWSER);
     let has_fetch_metadata = hints.has(Hints::FETCH);
     let cadence_fast = hints.has(Hints::CADENCE);
     let used_agent_trap = hints.has(Hints::AGENT_TRAP);
-    let agent = user_agent.unwrap_or("").to_ascii_lowercase();
+    let agent = user_agent.unwrap_or("");
     if agent.is_empty() {
         return if used_agent_trap || cadence_fast {
             ActorClass::Script
@@ -198,17 +227,17 @@ pub fn classify(user_agent: Option<&str>, hints: Hints) -> ActorClass {
             ActorClass::Unknown
         };
     }
-    if ai_user_agent(&agent) {
+    if ai_user_agent(agent) {
         return ActorClass::AiAgent;
     }
-    if browser_claim(&agent) {
+    if browser_claim(agent) {
         return if has_browser_hints || has_fetch_metadata {
             ActorClass::Browser
         } else {
             ActorClass::Script
         };
     }
-    if suspicious_user_agent(Some(&agent)) || script_user_agent(&agent) || used_agent_trap {
+    if suspicious || script_user_agent(agent) || used_agent_trap {
         return ActorClass::Script;
     }
     if cadence_fast {
@@ -242,6 +271,14 @@ struct BreadthState {
     addresses: Vec<IpAddr>,
     reported: bool,
     seq: u64,
+}
+
+pub struct Observed {
+    pub cadence: bool,
+    pub flagged: bool,
+    pub class: Option<ActorClass>,
+    pub requests: u64,
+    pub first_seen: Option<Instant>,
 }
 
 pub struct Detection {
@@ -406,6 +443,54 @@ impl Detection {
         state.requests.push_back(now);
         state.total_requests = state.total_requests.saturating_add(1);
         state.requests.len() >= CADENCE_REQUESTS
+    }
+
+    pub fn observe(&mut self, ip: IpAddr, now: Instant) -> Observed {
+        let (cadence, requests, probe_first) = {
+            let Some(state) = self.probe_state(ip, now) else {
+                return Observed {
+                    cadence: false,
+                    flagged: false,
+                    class: None,
+                    requests: 0,
+                    first_seen: None,
+                };
+            };
+            while let Some(oldest) = state.requests.front() {
+                if now.saturating_duration_since(*oldest) > CADENCE_WINDOW {
+                    state.requests.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if state.requests.len() >= MAX_TIMESTAMPS {
+                state.requests.pop_front();
+            }
+            state.requests.push_back(now);
+            state.total_requests = state.total_requests.saturating_add(1);
+            (
+                state.requests.len() >= CADENCE_REQUESTS,
+                state.total_requests,
+                state.first_seen,
+            )
+        };
+        let (flagged, class, flag_first) = match self.flags.get(&ip) {
+            Some(entry) if now < entry.expires_at => {
+                (true, Some(entry.class), Some(entry.first_seen))
+            }
+            Some(_) => {
+                self.flags.remove(&ip);
+                (false, None, None)
+            }
+            None => (false, None, None),
+        };
+        Observed {
+            cadence,
+            flagged,
+            class,
+            requests,
+            first_seen: probe_first.or(flag_first),
+        }
     }
 
     pub fn request_count(&self, ip: IpAddr) -> u64 {

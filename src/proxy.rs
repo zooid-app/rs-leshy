@@ -1,20 +1,21 @@
 //! spec: openspec/changes/bootstrap-leshy/specs/reverse-proxy/spec.md
 //! spec: openspec/changes/bootstrap-leshy/specs/detection-response/spec.md
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::convert::Infallible;
+use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
-use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt, Empty, Full};
-use hyper::body::{Body as HttpBody, Frame, Incoming};
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::client::legacy::Client;
@@ -35,7 +36,54 @@ use crate::trap::Trap;
 use crate::verdict::{self, Action, Context as VerdictContext, Decision};
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
-pub type ProxyBody = BoxBody<Bytes, BoxError>;
+pub struct ProxyBody(BodyKind);
+
+enum BodyKind {
+    Empty,
+    Full(Full<Bytes>),
+    Incoming(TimedBody),
+    Trickle(TrickleBody),
+}
+
+impl HttpBody for ProxyBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        match &mut self.get_mut().0 {
+            BodyKind::Empty => Poll::Ready(None),
+            BodyKind::Full(body) => match Pin::new(body).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
+                Poll::Ready(Some(Err(never))) => match never {},
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            },
+            BodyKind::Incoming(body) => Pin::new(body).poll_frame(cx),
+            BodyKind::Trickle(body) => Pin::new(body).poll_frame(cx),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match &self.0 {
+            BodyKind::Empty => true,
+            BodyKind::Full(body) => body.is_end_stream(),
+            BodyKind::Incoming(body) => body.is_end_stream(),
+            BodyKind::Trickle(_) => false,
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match &self.0 {
+            BodyKind::Empty => SizeHint::with_exact(0),
+            BodyKind::Full(body) => body.size_hint(),
+            BodyKind::Incoming(body) => body.size_hint(),
+            BodyKind::Trickle(_) => SizeHint::default(),
+        }
+    }
+}
 type UpstreamClient = Client<HttpConnector, ProxyBody>;
 type TunnelSender = mpsc::UnboundedSender<tokio::task::JoinHandle<()>>;
 
@@ -52,6 +100,19 @@ pub struct Runtime {
     delayed: Arc<AtomicUsize>,
     security_headers: Mutex<Vec<(String, String)>>,
     client: UpstreamClient,
+}
+
+fn security_header_name(name: &str) -> Option<&'static str> {
+    match name {
+        "content-security-policy" => Some("content-security-policy"),
+        "x-content-type-options" => Some("x-content-type-options"),
+        "x-frame-options" => Some("x-frame-options"),
+        "referrer-policy" => Some("referrer-policy"),
+        "permissions-policy" => Some("permissions-policy"),
+        "strict-transport-security" => Some("strict-transport-security"),
+        "server" => Some("server"),
+        _ => None,
+    }
 }
 
 impl Runtime {
@@ -109,27 +170,34 @@ impl Runtime {
     }
 
     fn remember_security_headers(&self, headers: &HeaderMap) {
-        const NAMES: [&str; 7] = [
-            "content-security-policy",
-            "x-content-type-options",
-            "x-frame-options",
-            "referrer-policy",
-            "permissions-policy",
-            "strict-transport-security",
-            "server",
-        ];
+        if !headers
+            .iter()
+            .any(|(name, _)| security_header_name(name.as_str()).is_some())
+        {
+            return;
+        }
         let mut stored = self
             .security_headers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for name in NAMES {
-            if let Some(value) = headers.get(name).and_then(|value| value.to_str().ok()) {
-                let truncated: String = value.chars().take(256).collect();
-                if let Some(slot) = stored.iter_mut().find(|(key, _)| key == name) {
+        for (name, value) in headers {
+            let Some(canonical) = security_header_name(name.as_str()) else {
+                continue;
+            };
+            let Ok(text) = value.to_str() else {
+                continue;
+            };
+            let truncated = if text.len() <= 256 {
+                text.to_owned()
+            } else {
+                text.chars().take(256).collect()
+            };
+            if let Some(slot) = stored.iter_mut().find(|(key, _)| key == canonical) {
+                if slot.1 != truncated {
                     slot.1 = truncated;
-                } else if stored.len() < 16 {
-                    stored.push((name.to_owned(), truncated));
                 }
+            } else if stored.len() < 16 {
+                stored.push((canonical.to_owned(), truncated));
             }
         }
     }
@@ -234,22 +302,28 @@ impl HttpBody for TrickleBody {
 }
 
 struct TimedBody {
-    inner: ProxyBody,
+    inner: Incoming,
     idle: Duration,
-    sleep: Pin<Box<tokio::time::Sleep>>,
+    last_activity: tokio::time::Instant,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl TimedBody {
-    fn new(inner: ProxyBody, idle: Duration) -> Self {
-        let deadline = tokio::time::Instant::now()
-            .checked_add(idle)
-            .unwrap_or_else(tokio::time::Instant::now);
+    fn new(inner: Incoming, idle: Duration) -> Self {
         Self {
             inner,
             idle,
-            sleep: Box::pin(tokio::time::sleep_until(deadline)),
+            last_activity: tokio::time::Instant::now(),
+            sleep: None,
         }
     }
+}
+
+fn body_timeout() -> BoxError {
+    Box::new(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "body idle timeout",
+    ))
 }
 
 impl HttpBody for TimedBody {
@@ -261,53 +335,62 @@ impl HttpBody for TimedBody {
         cx: &mut TaskContext<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         let this = self.get_mut();
-        if this.sleep.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(Some(Err(Box::new(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "body idle timeout",
-            )))));
+        if let Some(sleep) = this.sleep.as_mut()
+            && sleep.as_mut().poll(cx).is_ready()
+        {
+            return Poll::Ready(Some(Err(body_timeout())));
         }
         match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
-                let deadline = tokio::time::Instant::now()
-                    .checked_add(this.idle)
-                    .unwrap_or_else(tokio::time::Instant::now);
-                this.sleep.as_mut().reset(deadline);
+                this.last_activity = tokio::time::Instant::now();
+                if let Some(sleep) = this.sleep.as_mut() {
+                    let deadline = this
+                        .last_activity
+                        .checked_add(this.idle)
+                        .unwrap_or(this.last_activity);
+                    sleep.as_mut().reset(deadline);
+                }
                 Poll::Ready(Some(Ok(frame)))
             }
-            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(error))),
+            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(Box::new(error)))),
             Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                if this.sleep.is_none() {
+                    let deadline = this
+                        .last_activity
+                        .checked_add(this.idle)
+                        .unwrap_or(this.last_activity);
+                    this.sleep = Some(Box::pin(tokio::time::sleep_until(deadline)));
+                    if let Some(sleep) = this.sleep.as_mut()
+                        && sleep.as_mut().poll(cx).is_ready()
+                    {
+                        return Poll::Ready(Some(Err(body_timeout())));
+                    }
+                }
+                Poll::Pending
+            }
         }
     }
 
     fn is_end_stream(&self) -> bool {
         self.inner.is_end_stream()
     }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 fn full_body(bytes: impl Into<Bytes>) -> ProxyBody {
-    Full::new(bytes.into())
-        .map_err(|never: Infallible| match never {})
-        .boxed()
+    ProxyBody(BodyKind::Full(Full::new(bytes.into())))
 }
 
 fn empty_body() -> ProxyBody {
-    Empty::<Bytes>::new()
-        .map_err(|never: Infallible| match never {})
-        .boxed()
+    ProxyBody(BodyKind::Empty)
 }
 
-fn wrap_body(inner: ProxyBody, idle: Duration) -> ProxyBody {
-    TimedBody::new(inner, idle)
-        .map_err(|error: BoxError| error)
-        .boxed()
-}
-
-fn box_incoming(incoming: Incoming) -> ProxyBody {
-    incoming
-        .map_err(|error: hyper::Error| -> BoxError { Box::new(error) })
-        .boxed()
+fn wrap_incoming(incoming: Incoming, idle: Duration) -> ProxyBody {
+    ProxyBody(BodyKind::Incoming(TimedBody::new(incoming, idle)))
 }
 
 fn reply_parts(reply: Reply) -> (StatusCode, HeaderMap, String) {
@@ -343,7 +426,7 @@ fn reply_response(reply: Reply) -> Response<ProxyBody> {
 fn trickle_response(reply: Reply, stagger: Duration, permit: DelayPermit) -> Response<ProxyBody> {
     let (status, headers, body) = reply_parts(reply);
     let trickle = TrickleBody::new(body, stagger, permit);
-    response_with_parts(status, headers, trickle.boxed())
+    response_with_parts(status, headers, ProxyBody(BodyKind::Trickle(trickle)))
 }
 
 pub fn client_addr(peer: SocketAddr, headers: &HeaderMap, hops: usize) -> IpAddr {
@@ -437,42 +520,19 @@ fn suspicious_method(method: &str) -> bool {
     )
 }
 
-fn has_traversal(path: &str, query: Option<&str>) -> bool {
-    let joined = format!("{path} {}", query.unwrap_or(""));
-    verdict::is_traversal(&joined)
-}
-
-fn has_injection(path: &str, query: Option<&str>) -> bool {
-    let joined = format!("{path} {}", query.unwrap_or(""));
-    verdict::is_injection(&joined)
-}
-
-fn has_metadata_target(path: &str, query: Option<&str>, host: Option<&str>) -> bool {
-    let joined = format!("{path} {} {}", query.unwrap_or(""), host.unwrap_or(""));
-    let lower = verdict::normalized_signal_text(&joined);
-    [
-        "169.254.169.254",
-        "metadata.google.internal",
-        "169.254.170.2",
-        "fd00:ec2::254",
-        "/latest/meta-data",
-        "metadata/instance",
-        "cluster.local",
-        "kubernetes.default",
-        "svc.cluster.local",
-        "instance-data",
-    ]
-    .iter()
-    .any(|pattern| lower.contains(pattern))
-}
-
 fn connection_tokens(headers: &HeaderMap) -> Vec<HeaderName> {
     let mut tokens = Vec::new();
     for value in headers.get_all("connection") {
         if let Ok(text) = value.to_str() {
             for part in text.split(',') {
                 let trimmed = part.trim();
-                if let Ok(name) = HeaderName::from_bytes(trimmed.as_bytes()) {
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(name) = HeaderName::from_bytes(trimmed.as_bytes())
+                    && !is_hop_by_hop(&name)
+                    && !tokens.contains(&name)
+                {
                     tokens.push(name);
                 }
             }
@@ -496,78 +556,134 @@ fn is_hop_by_hop(name: &HeaderName) -> bool {
     )
 }
 
+fn remove_hop_by_hop(headers: &mut HeaderMap, nominated: &[HeaderName]) {
+    for name in [
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        headers.remove(name);
+    }
+    for name in nominated {
+        headers.remove(name);
+    }
+}
+
+fn sanitize_request_headers(
+    mut headers: HeaderMap,
+    websocket: bool,
+    peer: IpAddr,
+    host: Option<&str>,
+) -> HeaderMap {
+    let nominated = connection_tokens(&headers);
+    remove_hop_by_hop(&mut headers, &nominated);
+    headers.remove("x-forwarded-proto");
+    headers.remove("x-forwarded-host");
+    let mut combined = String::with_capacity(32);
+    if let Some(existing) = headers
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok())
+        && !existing.trim().is_empty()
+    {
+        combined.push_str(existing);
+        combined.push_str(", ");
+    }
+    let _ = write!(&mut combined, "{peer}");
+    if let Ok(value) = HeaderValue::from_maybe_shared(Bytes::from(combined)) {
+        headers.insert("x-forwarded-for", value);
+    }
+    headers.insert("x-forwarded-proto", HeaderValue::from_static("http"));
+    if let Some(host) = host {
+        let value = headers
+            .get("host")
+            .filter(|value| value.to_str().ok() == Some(host))
+            .cloned()
+            .or_else(|| HeaderValue::from_str(host).ok());
+        if let Some(value) = value {
+            headers.insert("x-forwarded-host", value);
+        }
+    }
+    if websocket {
+        headers.insert("connection", HeaderValue::from_static("Upgrade"));
+        headers.insert("upgrade", HeaderValue::from_static("websocket"));
+    }
+    headers
+}
+
 fn clean_request_headers(
     headers: &HeaderMap,
     websocket: bool,
     peer: IpAddr,
     host: Option<&str>,
 ) -> HeaderMap {
+    sanitize_request_headers(headers.clone(), websocket, peer, host)
+}
+
+fn sanitize_response_headers(headers: &mut HeaderMap) {
     let nominated = connection_tokens(headers);
-    let mut out = HeaderMap::new();
-    for (name, value) in headers {
-        if is_hop_by_hop(name) || nominated.contains(name) {
-            continue;
-        }
-        if name.as_str() == "x-forwarded-proto" || name.as_str() == "x-forwarded-host" {
-            continue;
-        }
-        out.append(name.clone(), value.clone());
-    }
-    let forwarded_for = out
-        .get("x-forwarded-for")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
-    let peer_text = peer.to_string();
-    let combined = match forwarded_for {
-        Some(existing) if !existing.trim().is_empty() => format!("{existing}, {peer_text}"),
-        _ => peer_text,
-    };
-    if let Ok(value) = HeaderValue::from_str(&combined) {
-        out.insert("x-forwarded-for", value);
-    }
-    out.insert("x-forwarded-proto", HeaderValue::from_static("http"));
-    if let Some(host) = host
-        && let Ok(value) = HeaderValue::from_str(host)
-    {
-        out.insert("x-forwarded-host", value);
-    }
-    if websocket {
-        out.insert("connection", HeaderValue::from_static("Upgrade"));
-        out.insert("upgrade", HeaderValue::from_static("websocket"));
-    }
-    out
+    remove_hop_by_hop(headers, &nominated);
 }
 
 fn clean_response_headers(headers: &HeaderMap) -> HeaderMap {
-    let nominated = connection_tokens(headers);
-    let mut out = HeaderMap::new();
-    for (name, value) in headers {
-        if is_hop_by_hop(name) || nominated.contains(name) {
-            continue;
-        }
-        out.append(name.clone(), value.clone());
-    }
+    let mut out = headers.clone();
+    sanitize_response_headers(&mut out);
     out
 }
 
 fn upstream_uri(authority: &str, path_and_query: &str) -> Option<Uri> {
-    format!("http://{authority}{path_and_query}").parse().ok()
+    Uri::builder()
+        .scheme("http")
+        .authority(authority)
+        .path_and_query(path_and_query)
+        .build()
+        .ok()
 }
 
 struct RequestMeta {
     client: IpAddr,
-    client_str: String,
-    method: String,
+    client_str: OnceLock<String>,
+    method: Method,
     path: String,
     query: Option<String>,
-    host: Option<String>,
-    user_agent: Option<String>,
-    sec_fetch_site: Option<String>,
+    host: Option<HeaderValue>,
+    user_agent: Option<HeaderValue>,
+    sec_fetch_site: Option<HeaderValue>,
+    scanner_agent: bool,
     headers: Vec<(String, String)>,
     actor: ActorClass,
     seq: u64,
     client_requests: u64,
     first_seen_secs: Option<u64>,
+}
+
+impl RequestMeta {
+    fn client_str(&self) -> &str {
+        self.client_str
+            .get_or_init(|| self.client.to_string())
+            .as_str()
+    }
+
+    fn host(&self) -> Option<&str> {
+        self.host.as_ref().and_then(|value| value.to_str().ok())
+    }
+
+    fn user_agent(&self) -> Option<&str> {
+        self.user_agent
+            .as_ref()
+            .and_then(|value| value.to_str().ok())
+    }
+
+    fn sec_fetch_site(&self) -> Option<&str> {
+        self.sec_fetch_site
+            .as_ref()
+            .and_then(|value| value.to_str().ok())
+    }
 }
 
 struct FlowState {
@@ -605,7 +721,7 @@ impl FlowState {
 struct ConnectionParams {
     peer: IpAddr,
     method: Method,
-    path_and_query: String,
+    uri: Uri,
 }
 
 struct ForwardInput {
@@ -616,16 +732,10 @@ struct ForwardInput {
     now: Instant,
 }
 
-fn first_seen_secs(runtime: &Runtime, client: IpAddr, now: Instant) -> Option<u64> {
-    let first = runtime.detection().first_seen(client)?;
-    let elapsed = now.saturating_duration_since(first).as_secs();
-    Some(telemetry::now_secs().saturating_sub(elapsed))
-}
-
 fn emit_probe(meta: &RequestMeta, signals: &[&'static str], status: Option<u16>, confidence: u8) {
     let mut event = Event::new(EventKind::Probe)
-        .http(&meta.method, &meta.path, status, meta.user_agent.as_deref())
-        .client(&meta.client_str)
+        .http(meta.method.as_str(), &meta.path, status, meta.user_agent())
+        .client(meta.client_str())
         .signals(signals)
         .confidence(confidence)
         .actor(meta.actor);
@@ -639,7 +749,7 @@ fn flag_client(runtime: &Runtime, meta: &RequestMeta, state: &mut FlowState, now
     if state.flagged {
         return false;
     }
-    if !verdict::can_flag(&runtime.config, meta.client, meta.sec_fetch_site.as_deref()) {
+    if !verdict::can_flag(&runtime.config, meta.client, meta.sec_fetch_site()) {
         return false;
     }
     runtime.detection().flag(meta.client, meta.actor, now);
@@ -650,6 +760,7 @@ fn flag_client(runtime: &Runtime, meta: &RequestMeta, state: &mut FlowState, now
 fn scan_confusion_and_secrets(
     runtime: &Runtime,
     meta: &RequestMeta,
+    headers: &HeaderMap,
     state: &mut FlowState,
     now: Instant,
 ) {
@@ -657,7 +768,7 @@ fn scan_confusion_and_secrets(
         return;
     }
     let path_query = meta.query.as_deref();
-    let mut ids = secret::scan_request(&runtime.key, &meta.headers, &meta.path, path_query, None);
+    let mut ids = secret::scan_header_map(&runtime.key, headers, &meta.path, path_query);
     if !state.body_text.is_empty() {
         for id in secret::scan(&runtime.key, &state.body_text) {
             if !ids.contains(&id) {
@@ -669,8 +780,8 @@ fn scan_confusion_and_secrets(
     state.replay_ids = ids;
     if replay {
         let mut event = Event::new(EventKind::SecretReplay)
-            .http(&meta.method, &meta.path, None, meta.user_agent.as_deref())
-            .client(&meta.client_str)
+            .http(meta.method.as_str(), &meta.path, None, meta.user_agent())
+            .client(meta.client_str())
             .token_ids(state.replay_ids.clone())
             .signal("secret_replay")
             .confidence(100)
@@ -700,8 +811,8 @@ fn scan_confusion_and_secrets(
         if crossed && flag_client(runtime, meta, state, now) {
             runtime.metrics.inc_wave();
             let mut event = Event::new(EventKind::Wave)
-                .http(&meta.method, &meta.path, None, meta.user_agent.as_deref())
-                .client(&meta.client_str)
+                .http(meta.method.as_str(), &meta.path, None, meta.user_agent())
+                .client(meta.client_str())
                 .signal("wave")
                 .actor(meta.actor)
                 .confidence(70);
@@ -714,7 +825,7 @@ fn scan_confusion_and_secrets(
 }
 
 fn check_sequences(runtime: &Runtime, meta: &RequestMeta, now: Instant) {
-    if runtime.config.sequences.is_empty() || meta.sec_fetch_site.as_deref() == Some("cross-site") {
+    if runtime.config.sequences.is_empty() || meta.sec_fetch_site() == Some("cross-site") {
         return;
     }
     let matched = runtime.detection().check_sequences(
@@ -726,8 +837,8 @@ fn check_sequences(runtime: &Runtime, meta: &RequestMeta, now: Instant) {
     for pair in matched {
         runtime.metrics.inc_sequence();
         let mut event = Event::new(EventKind::Sequence)
-            .http(&meta.method, &meta.path, None, meta.user_agent.as_deref())
-            .client(&meta.client_str)
+            .http(meta.method.as_str(), &meta.path, None, meta.user_agent())
+            .client(meta.client_str())
             .signal("sequence")
             .detail(pair)
             .actor(meta.actor)
@@ -746,15 +857,15 @@ fn check_form_proof(
     state: &mut FlowState,
     now: Instant,
 ) {
-    if state.path_listed_protected && verdict::is_unsafe_method(&meta.method) {
+    if state.path_listed_protected && verdict::is_unsafe_method(meta.method.as_str()) {
         let expected =
-            secret::sign(&runtime.key, "form-proof", &meta.client_str).unwrap_or_default();
+            secret::sign(&runtime.key, "form-proof", meta.client_str()).unwrap_or_default();
         let has_proof = check_cookie(headers, "session_proof", &expected);
         if !has_proof {
             state.signals.push("form_proof_missing");
             let event = Event::new(EventKind::FormProofMissing)
-                .http(&meta.method, &meta.path, None, meta.user_agent.as_deref())
-                .client(&meta.client_str)
+                .http(meta.method.as_str(), &meta.path, None, meta.user_agent())
+                .client(meta.client_str())
                 .signal("form_proof_missing")
                 .actor(meta.actor)
                 .confidence(60);
@@ -796,8 +907,8 @@ fn check_fingerprint(runtime: &Runtime, meta: &RequestMeta, headers: &HeaderMap,
     if crossed {
         runtime.metrics.inc_breadth();
         let mut event = Event::new(EventKind::Breadth)
-            .http(&meta.method, &meta.path, None, meta.user_agent.as_deref())
-            .client(&meta.client_str)
+            .http(meta.method.as_str(), &meta.path, None, meta.user_agent())
+            .client(meta.client_str())
             .signal("breadth")
             .detail(truncated)
             .actor(meta.actor)
@@ -859,7 +970,7 @@ async fn prepare_flow(
         if base.decoy_host {
             let _ = flag_client(runtime, &base.meta, &mut state, now);
         }
-        scan_confusion_and_secrets(runtime, &base.meta, &mut state, now);
+        scan_confusion_and_secrets(runtime, &base.meta, original_headers, &mut state, now);
     }
     state.decision = decide_for(
         runtime,
@@ -894,27 +1005,33 @@ async fn handle(
     mut req: Request<Incoming>,
     tunnel_tx: &TunnelSender,
 ) -> Response<ProxyBody> {
-    let method = req.method().clone();
-    if method == Method::CONNECT {
+    if req.method() == Method::CONNECT {
         return reply_response(Reply::text(405, "method not allowed\n"));
     }
     let now = Instant::now();
     let seq = runtime.next_seq();
     let websocket = is_websocket_upgrade(req.headers());
+    let mut base = inspect_request(&runtime, peer, &req, req.method(), seq, now);
     let client_upgrade = if websocket {
         Some(hyper::upgrade::on(&mut req))
     } else {
         None
     };
-    let original_headers = req.headers().clone();
-    let path_and_query = req
-        .uri()
-        .path_and_query()
-        .map_or_else(|| "/".to_owned(), |pq| pq.as_str().to_owned());
-    let base = inspect_request(&runtime, peer, &req, method.as_str(), seq, now);
-    let (_, body) = req.into_parts();
+    let (parts, body) = req.into_parts();
+    let original_headers = parts.headers;
+    let method = parts.method;
+    let uri = parts.uri;
     let (mut state, incoming, body_problem) =
         prepare_flow(&runtime, &base, &original_headers, Some(body), now).await;
+    let needs_headers = matches!(state.decision.action, Action::Local(_))
+        || (matches!(state.decision.action, Action::Forward)
+            && (state.trap.is_some()
+                || state.decision.decoy_on_not_found.is_some()
+                || !state.signals.is_empty()))
+        || !matches!(body_problem, BodyProblem::None);
+    if needs_headers {
+        base.meta.headers = headers_snapshot(&original_headers);
+    }
     match body_problem {
         BodyProblem::TooLarge => {
             let overflow_trap = state.trap.unwrap_or(Trap::Fallback);
@@ -932,7 +1049,7 @@ async fn handle(
     let conn = ConnectionParams {
         peer: peer.ip(),
         method,
-        path_and_query,
+        uri,
     };
     match state.decision.action {
         Action::Block => block_response(&runtime, &base.meta),
@@ -969,18 +1086,32 @@ fn inspect_request(
     runtime: &Runtime,
     peer: SocketAddr,
     req: &Request<Incoming>,
-    method: &str,
+    method: &Method,
     seq: u64,
     now: Instant,
 ) -> Base {
-    let headers_snapshot = headers_snapshot(req.headers());
-    let user_agent = header_str(req.headers(), "user-agent");
-    let host = header_str(req.headers(), "host").or_else(|| {
-        req.uri()
-            .authority()
-            .map(|authority| authority.as_str().to_owned())
-    });
-    let sec_fetch_site = header_str(req.headers(), "sec-fetch-site");
+    let user_agent = req
+        .headers()
+        .get("user-agent")
+        .filter(|value| value.to_str().is_ok())
+        .cloned();
+    let user_agent_text = user_agent.as_ref().and_then(|value| value.to_str().ok());
+    let host = req
+        .headers()
+        .get("host")
+        .filter(|value| value.to_str().is_ok())
+        .cloned()
+        .or_else(|| {
+            req.uri()
+                .authority()
+                .and_then(|authority| HeaderValue::from_str(authority.as_str()).ok())
+        });
+    let host_text = host.as_ref().and_then(|value| value.to_str().ok());
+    let sec_fetch_site = req
+        .headers()
+        .get("sec-fetch-site")
+        .filter(|value| value.to_str().is_ok())
+        .cloned();
     let path = req.uri().path().to_owned();
     let query = req.uri().query().map(str::to_owned);
     let client = client_addr(peer, req.headers(), runtime.config.trusted_proxy_hops);
@@ -991,49 +1122,52 @@ fn inspect_request(
         allow_token_matches(&runtime.config, req.headers()),
     );
     let trap = verdict::match_trap(&runtime.config, &path);
-    let decoy_host = verdict::is_decoy_host(&runtime.config, host.as_deref());
-    let (cadence, flagged, stored_class) = if allowed {
-        (false, false, None)
+    let decoy_host = verdict::is_decoy_host(&runtime.config, host_text);
+    let observation = if allowed {
+        None
     } else {
         let mut detection = runtime.detection();
-        let cadence = detection.observe_request(client, now);
-        let flagged = detection.is_flagged(client, now);
-        let class = detection.flag_class(client, now);
-        (cadence, flagged, class)
+        Some(detection.observe(client, now))
     };
+    let cadence = observation.as_ref().is_some_and(|entry| entry.cadence);
+    let flagged = observation.as_ref().is_some_and(|entry| entry.flagged);
+    let stored_class = observation.as_ref().and_then(|entry| entry.class);
+    let client_requests = observation.as_ref().map_or(0, |entry| entry.requests);
+    let first_seen_secs = observation
+        .as_ref()
+        .and_then(|entry| entry.first_seen)
+        .map(|first| {
+            let elapsed = now.saturating_duration_since(first).as_secs();
+            telemetry::now_secs().saturating_sub(elapsed)
+        });
+    let scanner_agent = !allowed && crate::flags::suspicious_user_agent(user_agent_text);
     let actor = classify_actor(
         runtime,
         req.headers(),
-        user_agent.as_deref(),
+        user_agent_text,
         allowed,
         cadence,
         trap,
+        scanner_agent,
     );
     if !allowed {
         runtime.metrics.inc_actor(actor);
     }
     let meta = RequestMeta {
         client,
-        client_str: client.to_string(),
-        method: method.to_owned(),
+        client_str: OnceLock::new(),
+        method: method.clone(),
         path,
         query,
         host,
         user_agent,
         sec_fetch_site,
-        headers: headers_snapshot,
+        scanner_agent,
+        headers: Vec::new(),
         actor,
         seq,
-        client_requests: if allowed {
-            0
-        } else {
-            runtime.detection().request_count(client)
-        },
-        first_seen_secs: if allowed {
-            None
-        } else {
-            first_seen_secs(runtime, client, now)
-        },
+        client_requests,
+        first_seen_secs,
     };
     Base {
         meta,
@@ -1052,6 +1186,7 @@ fn classify_actor(
     allowed: bool,
     cadence: bool,
     trap: Option<Trap>,
+    scanner_agent: bool,
 ) -> ActorClass {
     if allowed {
         return ActorClass::Unknown;
@@ -1072,26 +1207,32 @@ fn classify_actor(
     if verdict::actor_was_agent_trap(trap) {
         hints = hints.agent_trap();
     }
-    crate::flags::classify(user_agent, hints)
+    crate::flags::classify_with_suspicious(user_agent, hints, scanner_agent)
 }
 
 fn populate_signals(meta: &RequestMeta, trap: Option<Trap>, signals: &mut Vec<&'static str>) {
     if trap.is_some() {
         signals.push("trap_path");
     }
-    if suspicious_method(&meta.method) {
+    if suspicious_method(meta.method.as_str()) {
         signals.push("unusual_method");
     }
-    if has_injection(&meta.path, meta.query.as_deref()) {
+    let joined: Cow<'_, str> = match meta.query.as_deref() {
+        Some(query) if !query.is_empty() => Cow::Owned(format!("{} {}", meta.path, query)),
+        _ => Cow::Borrowed(meta.path.as_str()),
+    };
+    if verdict::is_injection(&joined) {
         signals.push("sql_injection");
     }
-    if has_traversal(&meta.path, meta.query.as_deref()) {
+    if verdict::is_traversal(&joined) {
         signals.push("path_traversal");
     }
-    if has_metadata_target(&meta.path, meta.query.as_deref(), meta.host.as_deref()) {
+    let metadata_target = verdict::is_metadata_target(&joined)
+        || meta.host().is_some_and(verdict::is_metadata_target);
+    if metadata_target {
         signals.push("cloud_metadata");
     }
-    if crate::flags::suspicious_user_agent(meta.user_agent.as_deref()) {
+    if meta.scanner_agent {
         signals.push("scanner_agent");
     }
 }
@@ -1111,9 +1252,9 @@ fn decide_for(
     let verdict_ctx = VerdictContext {
         config: &runtime.config,
         client_ip: meta.client,
-        method: &meta.method,
+        method: meta.method.as_str(),
         path: &meta.path,
-        sec_fetch_site: meta.sec_fetch_site.as_deref(),
+        sec_fetch_site: meta.sec_fetch_site(),
         flagged: state.flagged,
         flagged_class,
         allowed: state.allowed,
@@ -1126,12 +1267,12 @@ fn decide_for(
 fn block_response(runtime: &Runtime, meta: &RequestMeta) -> Response<ProxyBody> {
     let mut event = Event::new(EventKind::Blocked)
         .http(
-            &meta.method,
+            meta.method.as_str(),
             &meta.path,
             Some(403),
-            meta.user_agent.as_deref(),
+            meta.user_agent(),
         )
-        .client(&meta.client_str)
+        .client(meta.client_str())
         .signal("blocked")
         .actor(meta.actor)
         .confidence(80);
@@ -1153,9 +1294,9 @@ async fn serve_local(
     let view = RequestView {
         key: &runtime.key,
         config: &runtime.config,
-        client: &meta.client_str,
-        host: meta.host.as_deref(),
-        method: &meta.method,
+        client: meta.client_str(),
+        host: meta.host(),
+        method: meta.method.as_str(),
         path: &meta.path,
         query: meta.query.as_deref(),
         body: &state.body_text,
@@ -1177,13 +1318,13 @@ async fn serve_local(
             if !before && state.flagged {
                 let event = Event::new(EventKind::MazeDepth)
                     .http(
-                        &meta.method,
+                        meta.method.as_str(),
                         &meta.path,
                         Some(200),
-                        meta.user_agent.as_deref(),
+                        meta.user_agent(),
                     )
                     .trap(Trap::Maze)
-                    .client(&meta.client_str)
+                    .client(meta.client_str())
                     .signal("maze_depth")
                     .actor(meta.actor)
                     .confidence(75);
@@ -1196,20 +1337,20 @@ async fn serve_local(
     let trickle = if runtime.config.mode == Mode::Report {
         None
     } else {
-        let jitter = runtime.jitter(&meta.client_str, &meta.path, meta.seq);
+        let jitter = runtime.jitter(meta.client_str(), &meta.path, meta.seq);
         tokio::time::sleep(jitter).await;
         maze_tarpit(runtime, meta, &reply, output.trap, output.maze_depth).await
     };
     let mut event = Event::new(EventKind::TrapHit)
         .http(
-            &meta.method,
+            meta.method.as_str(),
             &meta.path,
             Some(reply.status),
-            meta.user_agent.as_deref(),
+            meta.user_agent(),
         )
         .trap(output.trap)
         .token_ids(output.token_ids)
-        .client(&meta.client_str)
+        .client(meta.client_str())
         .confidence(70)
         .actor(meta.actor);
     if !state.signals.is_empty() {
@@ -1249,13 +1390,13 @@ async fn maze_tarpit(
     runtime.metrics.inc_delayed();
     let mut event = Event::new(EventKind::Delayed)
         .http(
-            &meta.method,
+            meta.method.as_str(),
             &meta.path,
             Some(reply.status),
-            meta.user_agent.as_deref(),
+            meta.user_agent(),
         )
         .trap(Trap::Maze)
-        .client(&meta.client_str)
+        .client(meta.client_str())
         .actor(meta.actor)
         .confidence(50);
     if let Some(secs) = meta.first_seen_secs {
@@ -1274,19 +1415,19 @@ fn shadow_write(runtime: &Runtime, meta: &RequestMeta) -> Response<ProxyBody> {
     let confirmation = crate::maze::derive_hex(
         &runtime.key,
         "shadow-write",
-        &format!("{}:{}", meta.client_str, meta.seq),
+        &format!("{}:{}", meta.client_str(), meta.seq),
         16,
     );
     runtime.metrics.inc_shadow_write();
     runtime.metrics.inc_shadowed_write();
     let event = Event::new(EventKind::ShadowWrite)
         .http(
-            &meta.method,
+            meta.method.as_str(),
             &meta.path,
             Some(201),
-            meta.user_agent.as_deref(),
+            meta.user_agent(),
         )
-        .client(&meta.client_str)
+        .client(meta.client_str())
         .signal("shadow_write")
         .actor(meta.actor)
         .confidence(80);
@@ -1308,32 +1449,32 @@ async fn forward_shadow(
     };
     runtime.metrics.inc_shadow();
     let event = Event::new(EventKind::Shadowed)
-        .http(&meta.method, &meta.path, None, meta.user_agent.as_deref())
-        .client(&meta.client_str)
+        .http(meta.method.as_str(), &meta.path, None, meta.user_agent())
+        .client(meta.client_str())
         .signal("shadow")
         .actor(meta.actor)
         .confidence(90);
     telemetry::emit(&event);
-    let headers = clean_request_headers(original, false, conn.peer, meta.host.as_deref());
-    let Some(uri) = upstream_uri(&shadow, &conn.path_and_query) else {
+    let headers = clean_request_headers(original, false, conn.peer, meta.host());
+    let path_and_query = conn.uri.path_and_query().map_or("/", |pq| pq.as_str());
+    let Some(uri) = upstream_uri(&shadow, path_and_query) else {
         return bad_gateway();
     };
     let body = match state.body_override.clone() {
         Some(bytes) => full_body(bytes),
         None => match incoming {
-            Some(body) => wrap_body(box_incoming(body), runtime.config.idle_timeout),
+            Some(body) => wrap_incoming(body, runtime.config.idle_timeout),
             None => empty_body(),
         },
     };
     match send_upstream(runtime, &conn.method, uri, headers, body).await {
         Ok(response) => {
             let (parts, upstream_body) = response.into_parts();
-            let mut out = Response::new(wrap_body(
-                box_incoming(upstream_body),
-                runtime.config.idle_timeout,
-            ));
+            let mut headers = parts.headers;
+            sanitize_response_headers(&mut headers);
+            let mut out = Response::new(wrap_incoming(upstream_body, runtime.config.idle_timeout));
             *out.status_mut() = parts.status;
-            *out.headers_mut() = clean_response_headers(&parts.headers);
+            *out.headers_mut() = headers;
             out
         }
         Err(_) => bad_gateway(),
@@ -1382,18 +1523,18 @@ async fn forward_real(
         now,
     } = input;
     if websocket && let Some(upgrade) = client_upgrade {
-        return forward_websocket(conn, &original, runtime, meta, state, upgrade, tunnel_tx).await;
+        return forward_websocket(conn, original, runtime, meta, state, upgrade, tunnel_tx).await;
     }
-    let authority = runtime.config.upstream.clone();
-    let Some(uri) = upstream_uri(&authority, &conn.path_and_query) else {
+    let path_and_query = conn.uri.path_and_query().map_or("/", |pq| pq.as_str());
+    let Some(uri) = upstream_uri(&runtime.config.upstream, path_and_query) else {
         return reply_response(Reply::text(400, "bad request\n"));
     };
-    let headers = clean_request_headers(&original, false, conn.peer, meta.host.as_deref());
+    let headers = sanitize_request_headers(original, false, conn.peer, meta.host());
     let body = match state.body_override.clone() {
         Some(bytes) => full_body(bytes),
         None => match incoming {
-            Some(body) => wrap_body(box_incoming(body), runtime.config.idle_timeout),
-            None => empty_body(),
+            Some(body) if !body.is_end_stream() => wrap_incoming(body, runtime.config.idle_timeout),
+            Some(_) | None => empty_body(),
         },
     };
     let upstream = match send_upstream(runtime, &conn.method, uri, headers, body).await {
@@ -1425,8 +1566,8 @@ async fn finish_forward(
             && !state.allowed
             && runtime.config.mode != Mode::Report
             && !runtime.config.disabled_traps.contains(&Trap::FakeErrors)
-            && (has_injection(&meta.path, meta.query.as_deref())
-                || has_traversal(&meta.path, meta.query.as_deref()));
+            && (state.signals.contains(&"sql_injection")
+                || state.signals.contains(&"path_traversal"));
         let swap = state
             .decision
             .decoy_on_not_found
@@ -1450,16 +1591,17 @@ async fn finish_forward(
     }
     runtime.metrics.inc_forwarded();
     let (parts, upstream_body) = upstream.into_parts();
+    let status = parts.status;
     if let Some(trap) = state.trap {
         let mut event = Event::new(EventKind::TrapHit)
             .http(
-                &meta.method,
+                meta.method.as_str(),
                 &meta.path,
-                Some(parts.status.as_u16()),
-                meta.user_agent.as_deref(),
+                Some(status.as_u16()),
+                meta.user_agent(),
             )
             .trap(trap)
-            .client(&meta.client_str)
+            .client(meta.client_str())
             .confidence(70)
             .actor(meta.actor);
         if !state.signals.is_empty() {
@@ -1470,7 +1612,8 @@ async fn finish_forward(
         }
         telemetry::emit(&event);
     }
-    let mut headers = clean_response_headers(&parts.headers);
+    let mut headers = parts.headers;
+    sanitize_response_headers(&mut headers);
     if state.decision.breadcrumbs {
         add_breadcrumb(&runtime.config, &mut headers);
     }
@@ -1479,7 +1622,7 @@ async fn finish_forward(
         && runtime.config.mode != Mode::Report
         && (state.flagged || !state.signals.is_empty());
     let inject_confusion = metadata_injection(runtime, meta, state);
-    let body = if (inject_links || inject_confusion) && is_html_bounded(&parts.headers) {
+    let body = if (inject_links || inject_confusion) && is_html_bounded(&headers) {
         let Ok(original) = collect_response(upstream_body, runtime.config.idle_timeout).await
         else {
             return bad_gateway();
@@ -1499,10 +1642,10 @@ async fn finish_forward(
         }
         full_body(text)
     } else {
-        wrap_body(box_incoming(upstream_body), runtime.config.idle_timeout)
+        wrap_incoming(upstream_body, runtime.config.idle_timeout)
     };
     let mut response = Response::new(body);
-    *response.status_mut() = parts.status;
+    *response.status_mut() = status;
     *response.headers_mut() = headers;
     response
 }
@@ -1519,7 +1662,7 @@ fn add_form_proof_cookie(
     {
         return;
     }
-    if let Some(signature) = secret::sign(&runtime.key, "form-proof", &meta.client_str) {
+    if let Some(signature) = secret::sign(&runtime.key, "form-proof", meta.client_str()) {
         let cookie = format!("session_proof={signature}; Path=/; HttpOnly; SameSite=Lax");
         if let Ok(value) = HeaderValue::from_str(&cookie) {
             headers.append("set-cookie", value);
@@ -1542,7 +1685,7 @@ fn rewrite_html(
             &text,
             &runtime.config.prefix,
             &runtime.key,
-            &meta.client_str,
+            meta.client_str(),
             meta.seq,
         );
     }
@@ -1550,7 +1693,7 @@ fn rewrite_html(
         text = crate::confusion::inject_html(
             &text,
             &runtime.key,
-            &meta.client_str,
+            meta.client_str(),
             &meta.path,
             meta.seq,
         );
@@ -1626,12 +1769,12 @@ fn count_not_found(runtime: &Runtime, meta: &RequestMeta, state: &mut FlowState,
         runtime.metrics.inc_wave();
         let mut event = Event::new(EventKind::Wave)
             .http(
-                &meta.method,
+                meta.method.as_str(),
                 &meta.path,
                 Some(404),
-                meta.user_agent.as_deref(),
+                meta.user_agent(),
             )
-            .client(&meta.client_str)
+            .client(meta.client_str())
             .signal("not_found_wave")
             .actor(meta.actor)
             .confidence(60);
@@ -1687,7 +1830,7 @@ async fn read_body_bounded(mut body: Incoming, limit: usize, idle: Duration) -> 
 
 async fn forward_websocket(
     conn: &ConnectionParams,
-    original: &HeaderMap,
+    original: HeaderMap,
     runtime: &Runtime,
     meta: &RequestMeta,
     state: &mut FlowState,
@@ -1701,10 +1844,11 @@ async fn forward_websocket(
         },
         _ => runtime.config.upstream.clone(),
     };
-    let Some(uri) = upstream_uri(&authority, &conn.path_and_query) else {
+    let path_and_query = conn.uri.path_and_query().map_or("/", |pq| pq.as_str());
+    let Some(uri) = upstream_uri(&authority, path_and_query) else {
         return reply_response(Reply::text(400, "bad request\n"));
     };
-    let headers = clean_request_headers(original, true, conn.peer, meta.host.as_deref());
+    let headers = sanitize_request_headers(original, true, conn.peer, meta.host());
     let connect = tokio::time::timeout(
         runtime.config.request_timeout,
         TcpStream::connect(&authority),
@@ -1758,7 +1902,7 @@ async fn forward_websocket(
     if headers.contains_key("upgrade") {
         headers.remove("upgrade");
     }
-    let mut response = Response::new(wrap_body(box_incoming(body), runtime.config.idle_timeout));
+    let mut response = Response::new(wrap_incoming(body, runtime.config.idle_timeout));
     *response.status_mut() = parts.status;
     *response.headers_mut() = headers;
     runtime.metrics.inc_forwarded();
@@ -1825,6 +1969,7 @@ pub async fn run(config: Config, key: Vec<u8>, metrics: Arc<Metrics>) -> std::io
     let mut tasks: JoinSet<()> = JoinSet::new();
     tokio::pin!(shutdown);
     loop {
+        while tasks.try_join_next().is_some() {}
         let permit = tokio::select! {
             () = shutdown.as_mut() => {
                 let _ = shutdown_tx.send(true);

@@ -3,6 +3,7 @@
 //! 16 bytes of keyed identifier followed by 16 bytes of keyed watermark.
 
 use hmac::{Hmac, KeyInit, Mac};
+use http::HeaderMap;
 use sha2::Sha256;
 
 pub const ID_HEX_LEN: usize = 32;
@@ -161,8 +162,12 @@ pub fn verify_candidate(key: &[u8], candidate: &str) -> Option<String> {
 
 pub fn scan(key: &[u8], text: &str) -> Vec<String> {
     let mut ids = Vec::new();
-    scan_text(key, text, &mut ids, 0);
+    scan_into(key, text, &mut ids, 0);
     ids
+}
+
+fn scan_into(key: &[u8], text: &str, ids: &mut Vec<String>, depth: u8) {
+    scan_text(key, text, ids, depth);
 }
 
 fn push_id(ids: &mut Vec<String>, id: String) {
@@ -173,22 +178,24 @@ fn push_id(ids: &mut Vec<String>, id: String) {
 
 fn scan_text(key: &[u8], text: &str, ids: &mut Vec<String>, depth: u8) {
     let bytes = text.as_bytes();
-    let mut run_start: Option<usize> = None;
-    for (index, byte) in bytes.iter().enumerate() {
-        let is_hex = hex_value(*byte).is_some();
-        match (run_start, is_hex) {
-            (None, true) => run_start = Some(index),
-            (Some(start), false) => {
-                scan_hex_run(key, bytes, start, index, ids);
-                run_start = None;
+    if bytes.len() >= TOKEN_HEX_LEN {
+        let mut run_start: Option<usize> = None;
+        for (index, byte) in bytes.iter().enumerate() {
+            let is_hex = hex_value(*byte).is_some();
+            match (run_start, is_hex) {
+                (None, true) => run_start = Some(index),
+                (Some(start), false) => {
+                    scan_hex_run(key, bytes, start, index, ids);
+                    run_start = None;
+                }
+                _ => {}
             }
-            _ => {}
+        }
+        if let Some(start) = run_start {
+            scan_hex_run(key, bytes, start, bytes.len(), ids);
         }
     }
-    if let Some(start) = run_start {
-        scan_hex_run(key, bytes, start, bytes.len(), ids);
-    }
-    if depth < MAX_SCAN_DEPTH {
+    if depth < MAX_SCAN_DEPTH && text.bytes().filter(|byte| *byte == b'.').count() >= 2 {
         scan_jwts(key, text, ids, depth);
     }
 }
@@ -223,7 +230,7 @@ fn scan_jwts(key: &[u8], text: &str, ids: &mut Vec<String>, depth: u8) {
                 '"' | '\'' | ',' | ';' | '(' | ')' | '<' | '>' | '[' | ']' | '{' | '}'
             )
     }) {
-        if part.len() > MAX_JWT_LEN || part.matches('.').count() != 2 {
+        if part.len() > MAX_JWT_LEN || part.bytes().filter(|byte| *byte == b'.').count() != 2 {
             continue;
         }
         let mut segments = part.split('.');
@@ -246,6 +253,18 @@ fn scan_jwts(key: &[u8], text: &str, ids: &mut Vec<String>, depth: u8) {
     }
 }
 
+fn scan_header_pair(key: &[u8], name: &str, value: &str, ids: &mut Vec<String>) {
+    scan_into(key, name, ids, 0);
+    scan_into(key, value, ids, 0);
+    if name.eq_ignore_ascii_case("authorization")
+        && let Some(encoded) = strip_prefix_ignore_case(value, "basic ")
+        && let Some(decoded) = b64_decode(encoded.trim(), false)
+        && let Ok(decoded) = std::str::from_utf8(&decoded)
+    {
+        scan_into(key, decoded, ids, 0);
+    }
+}
+
 pub fn scan_request(
     key: &[u8],
     headers: &[(String, String)],
@@ -254,34 +273,36 @@ pub fn scan_request(
     body: Option<&str>,
 ) -> Vec<String> {
     let mut ids = Vec::new();
-    for id in scan(key, path) {
-        push_id(&mut ids, id);
-    }
+    scan_into(key, path, &mut ids, 0);
     if let Some(query) = query {
-        for id in scan(key, query) {
-            push_id(&mut ids, id);
-        }
+        scan_into(key, query, &mut ids, 0);
     }
     for (name, value) in headers {
-        for id in scan(key, name) {
-            push_id(&mut ids, id);
-        }
-        for id in scan(key, value) {
-            push_id(&mut ids, id);
-        }
-        if name.eq_ignore_ascii_case("authorization")
-            && let Some(encoded) = strip_prefix_ignore_case(value, "basic ")
-            && let Some(decoded) = b64_decode(encoded.trim(), false)
-            && let Ok(decoded) = std::str::from_utf8(&decoded)
-        {
-            for id in scan(key, decoded) {
-                push_id(&mut ids, id);
-            }
-        }
+        scan_header_pair(key, name, value, &mut ids);
     }
     if let Some(body) = body {
-        for id in scan(key, body) {
-            push_id(&mut ids, id);
+        scan_into(key, body, &mut ids, 0);
+    }
+    ids
+}
+
+pub fn scan_header_map(
+    key: &[u8],
+    headers: &HeaderMap,
+    path: &str,
+    query: Option<&str>,
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    scan_into(key, path, &mut ids, 0);
+    if let Some(query) = query {
+        scan_into(key, query, &mut ids, 0);
+    }
+    for (name, value) in headers {
+        if let Ok(text) = value.to_str() {
+            scan_header_pair(key, name.as_str(), text, &mut ids);
+        } else {
+            let lossy = String::from_utf8_lossy(value.as_bytes());
+            scan_header_pair(key, name.as_str(), &lossy, &mut ids);
         }
     }
     ids
