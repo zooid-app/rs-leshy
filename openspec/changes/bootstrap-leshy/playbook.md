@@ -52,7 +52,9 @@ Nothing is collected. The point is to derail.
 - Contradicting documentation: v1 says one field name, the error says another.
 - A CAPTCHA that is always almost right; an OTP "sent to the admin" that never arrives.
 
-## Making it stop or waste its report
+## Wrecking the report
+
+The aim: a spent budget and a report with nothing real in it. Keep the agent busy; telling it to stop saves it money, so use that sparingly. Turn on `LESHY_ISOLATE` so a flagged agent cannot keep testing the real app.
 
 - A fake flag or a fake admin record, so it declares victory.
 - Many plausible "findings", so the real report is mostly noise.

@@ -66,7 +66,8 @@
 
 - [ ] 10.1 Public address, reserved prefix and the decoy wiring test
 - [ ] 10.2 Fake admin API, registry, git, AWS and cluster hook endpoints
-- [ ] 10.3 Injected confusion for flagged agents, and the bait text test
+- [ ] 10.3 Injected confusion for flagged agents, false findings, and the bait text test
+- [ ] 10.3a Isolation of flagged agents
 - [ ] 10.4 Slowdown: retry hints, job polling, long listings, fake success
 - [ ] 10.5 Shadow upstream
 - [ ] 10.6 Point a real agent at a test deployment and record what it falls for (verify skill)

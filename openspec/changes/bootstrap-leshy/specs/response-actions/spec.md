@@ -7,6 +7,17 @@ The system SHALL forward untouched, without detection, requests from `LESHY_ALLO
 - **WHEN** a request carries the allow token and probes `/.env`
 - **THEN** the upstream response is returned and nothing is flagged
 
+### Requirement: Flagged agents can be isolated from the application
+The system SHALL, when `LESHY_ISOLATE=true` in `decoy` mode, answer every request from a flagged client labelled `ai_agent` or `script` from traps, or from the shadow upstream when one is set, and never from the real upstream. It is off by default.
+
+#### Scenario: Real route after flagging
+- **WHEN** isolation is on and a flagged agent requests a route the application serves
+- **THEN** the real upstream receives nothing
+
+#### Scenario: Default
+- **WHEN** isolation is not enabled
+- **THEN** existing routes are still forwarded
+
 ### Requirement: Operator block list
 The system SHALL answer 403 to addresses in `LESHY_BLOCK_CIDRS`, except in `report` mode.
 

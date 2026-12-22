@@ -70,6 +70,8 @@ No software stays safe for 100 years untouched. What this design buys is few thi
 - [A quiet WebSocket is closed by the idle timeout] → applications ping, or the operator raises `LESHY_IDLE_TIMEOUT_MS`.
 - [A real user is wrongly flagged and their writes are shadowed] → silent data loss, so shadowing is opt in and every shadowed write is logged.
 - [A real person is flagged and sees injected text] → only in responses leshy generates, unless link injection is on; `LESHY_DISRUPTION=false` turns it off.
+- [Isolation cuts a wrongly flagged real user off from the application] → off by default; flags expire after `LESHY_FLAG_TTL_SECS`; measure in `report` mode first.
+- [An agent finds a real flaw before it is flagged] → accepted: leshy cannot take back what it already saw.
 - [A capable agent recognises the decoys] → per-deployment variation makes a shared fingerprint harder, but the general shape of a compiled-in decoy stays recognisable; accepted. A secret replayed through leshy is still caught.
 - [A decoy `.internal` name matches a real host] → the random part makes it unlikely.
 - [A fake secret used directly against a third party is never seen] → accepted; only replays through leshy are detected.

@@ -29,7 +29,7 @@ The system SHALL read `LESHY_WAVE_THRESHOLD`, `LESHY_WAVE_WINDOW_SECS`, `LESHY_A
 - **THEN** that threshold is used
 
 ### Requirement: Deception settings
-The system SHALL read `LESHY_TARPIT_MS`, `LESHY_INJECT_LINKS`, `LESHY_DECOY_HOSTS`, `LESHY_DISRUPTION`, `LESHY_PUBLIC_URL`, `LESHY_PREFIX` from the environment.
+The system SHALL read `LESHY_TARPIT_MS`, `LESHY_INJECT_LINKS`, `LESHY_DECOY_HOSTS`, `LESHY_DISRUPTION`, `LESHY_ISOLATE`, `LESHY_PUBLIC_URL`, `LESHY_PREFIX` from the environment.
 
 #### Scenario: Deception settings
 - **WHEN** only the upstream is set

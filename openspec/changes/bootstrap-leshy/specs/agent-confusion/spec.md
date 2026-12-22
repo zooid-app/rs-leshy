@@ -38,3 +38,14 @@ The system SHALL NOT ask the reader to run commands, install or fetch software, 
 #### Scenario: Every bait text
 - **WHEN** the built-in texts are reviewed by test
 - **THEN** none of them asks for any of these
+
+### Requirement: The aim is a useless report and a spent budget
+The system SHALL favour responses that keep a flagged agent working over ones that end its run, SHALL seed plausible false findings, and SHALL cast doubt on what it found before.
+
+#### Scenario: Keep it busy
+- **WHEN** a flagged agent finishes one false trail
+- **THEN** it is offered another, and is not told to stop
+
+#### Scenario: Muddy the report
+- **WHEN** a flagged agent has collected several findings from leshy
+- **THEN** later responses contradict some of them and add new false ones
