@@ -6,6 +6,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 const SMALL_SIZE: usize = 2048;
 const LARGE_SIZE: usize = 65_536;
+const NOT_FOUND_BODY: &[u8] = b"not found\n";
 const PAGE: &[u8] = concat!(
     "<!doctype html><html><head><title>real page</title></head>",
     "<body><main>Hello from the real application.</main></body></html>"
@@ -15,6 +16,7 @@ const PAGE: &[u8] = concat!(
 struct Responses {
     small: Vec<u8>,
     large: Vec<u8>,
+    not_found: Vec<u8>,
 }
 
 fn response(size: usize) -> Vec<u8> {
@@ -28,6 +30,16 @@ fn response(size: usize) -> Vec<u8> {
     );
     let mut out = header.into_bytes();
     out.extend_from_slice(&body);
+    out
+}
+
+fn not_found_response() -> Vec<u8> {
+    let header = format!(
+        "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+        NOT_FOUND_BODY.len()
+    );
+    let mut out = header.into_bytes();
+    out.extend_from_slice(NOT_FOUND_BODY);
     out
 }
 
@@ -53,6 +65,8 @@ async fn serve_connection(mut stream: TcpStream, responses: Arc<Responses>) {
         };
         let response = if buffer.starts_with(b"GET /large") {
             responses.large.as_slice()
+        } else if buffer.starts_with(b"GET /.env ") || buffer.starts_with(b"GET /.env\r\n") {
+            responses.not_found.as_slice()
         } else {
             responses.small.as_slice()
         };
@@ -86,6 +100,7 @@ async fn main() {
     let responses = Arc::new(Responses {
         small: response(SMALL_SIZE),
         large: response(LARGE_SIZE),
+        not_found: not_found_response(),
     });
     loop {
         if let Ok((stream, _)) = listener.accept().await {
