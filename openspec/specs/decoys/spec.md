@@ -1,7 +1,7 @@
 # decoys Specification
 
 ## Purpose
-Serve harmless uncacheable decoy responses in place of missing routes and an endless generated maze, without shadowing real routes or announcing leshy.
+Serve harmless uncacheable decoy responses in place of missing routes and an endless generated maze when aggressiveness and decoy policy make them eligible, without shadowing real routes or announcing leshy.
 
 ## Requirements
 
@@ -13,7 +13,7 @@ The system SHALL forward a candidate trap path to the upstream before serving an
 - **THEN** the client receives the upstream response
 
 #### Scenario: Nobody owns the path
-- **WHEN** the upstream answers 404 for `/.env` and the path is not in the route table
+- **WHEN** `LESHY_AGGRESSIVENESS=balanced`, the upstream answers 404 for `/.env`, and the path is not in the route table
 - **THEN** the client receives a fake `.env` with status 200
 
 #### Scenario: Reserved prefix owned by the app
@@ -84,23 +84,38 @@ The system SHALL send decoys with the security headers seen on upstream response
 - **WHEN** a client compares a decoy with a real response
 - **THEN** the server and security headers agree
 
-### Requirement: Unmatched paths with 404 meet a trap
-When a route table is authoritative and an upstream request for a path missing from the table answers 404, the system SHALL serve a decoy to the client regardless of client class. The decoy SHALL use the catalog family for that path when one exists and the fallback trap otherwise, unless the matching trap family is disabled.
+### Requirement: Unmatched paths with 404 meet a trap outside safe mode
+When a route table is authoritative, `LESHY_AGGRESSIVENESS` is `balanced` or `aggressive`, and an upstream request for a path missing from the table answers 404, the system SHALL serve a decoy to the client regardless of client class. The decoy SHALL use the catalog family for that path when one exists and the fallback trap otherwise, unless the matching trap family is disabled.
 
 #### Scenario: Unknown missing path
-- **WHEN** the route table is authoritative, `/old/config.bak` is not in it, and the upstream answers 404
+- **WHEN** `LESHY_AGGRESSIVENESS=balanced`, the route table is authoritative, `/old/config.bak` is not in it, and the upstream answers 404
 - **THEN** the client receives a decoy
 
 #### Scenario: Disabled trap family
-- **WHEN** the matching trap family is in `LESHY_DISABLED_TRAPS` and the upstream answers 404
+- **WHEN** `LESHY_AGGRESSIVENESS=balanced`, the matching trap family is in `LESHY_DISABLED_TRAPS`, and the upstream answers 404
 - **THEN** the path is forwarded like any other without a decoy
 
+### Requirement: Safe mode preserves route-table miss 404s
+In `safe` aggressiveness, when a route table is authoritative and a path missing from the table answers upstream 404, the system SHALL return that 404 unchanged without a decoy. `LESHY_DECOY_WHEN=always` SHALL make unmatched paths that are not curated safe probes fallback trap-eligible.
+
+#### Scenario: Safe route-table miss
+- **WHEN** `LESHY_AGGRESSIVENESS=safe`, the route table is authoritative, `/old/config.bak` is not in it, and the upstream answers 404
+- **THEN** the client receives the upstream 404 unchanged without a decoy
+
+#### Scenario: Safe widening
+- **WHEN** `LESHY_AGGRESSIVENESS=safe`, `LESHY_DECOY_WHEN=always`, the route table is authoritative, `/old/config.bak` is not in it, and the upstream answers 404
+- **THEN** the client receives a fallback decoy
+
 ### Requirement: Upstream failure fallback preserves trap candidates
-When the upstream is unreachable or times out, the system SHALL serve a decoy for a path that is trap-eligible by catalog, reserved prefix, route table mismatch or `LESHY_DECOY_WHEN=always`. It SHALL return the upstream gateway error for a route present in the route table.
+When the upstream is unreachable or times out, the system SHALL serve a decoy for a path that is decoy-eligible under the active aggressiveness and `LESHY_DECOY_WHEN`, using the same rules as an upstream 404. It SHALL return the upstream gateway error for a route present in the route table and for paths that are not decoy-eligible, including curated safe probes in `safe` aggressiveness.
 
 #### Scenario: Upstream down on a trap candidate
-- **WHEN** the upstream is unreachable and a client requests `/.env` without an authoritative route match
+- **WHEN** `LESHY_AGGRESSIVENESS=balanced`, the upstream is unreachable, and a client requests `/.env` without an authoritative route match
 - **THEN** the client receives a decoy instead of 502
+
+#### Scenario: Upstream down on a safe probe
+- **WHEN** `LESHY_AGGRESSIVENESS=safe` and the upstream is unreachable for `/.env`
+- **THEN** the client receives 502 or 504 and no fake file
 
 #### Scenario: Upstream down on a known route
 - **WHEN** the upstream is unreachable and the path matches the route table

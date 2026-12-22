@@ -6,7 +6,7 @@ Translate flags, secret replays and mode settings into report, decoy or block re
 ## Requirements
 
 ### Requirement: The mode decides the response
-The system SHALL treat a trap hit or a secret replay according to `LESHY_MODE`: `report` forwards every request unchanged, `decoy` serves decoys, `block` also answers 403 to a flagged client until the flag expires.
+The system SHALL treat a trap hit or a secret replay according to `LESHY_MODE` and the active aggressiveness: `report` forwards every request unchanged, `decoy` serves decoys for paths made decoy-eligible by aggressiveness and decoy policy, and `block` also answers 403 to a flagged client until the flag expires.
 
 #### Scenario: Report
 - **WHEN** the mode is `report` and a client requests `/.env`

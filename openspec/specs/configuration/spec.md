@@ -66,15 +66,19 @@ The system SHALL read `LESHY_APP_PATHS`, `LESHY_OPENAPI_URL` and `LESHY_OPENAPI_
 - **THEN** startup fails and names `LESHY_OPENAPI_URL`
 
 ### Requirement: Decoy policy setting
-The system SHALL read `LESHY_DECOY_WHEN` as `not-found` (default) or `always`. `always` SHALL widen upstream 404 trap eligibility to paths not in the route table, but SHALL NOT answer locally before checking the upstream, SHALL NOT shadow a non-404 response, and SHALL NOT trap a route present in the route table.
+The system SHALL read `LESHY_DECOY_WHEN` as `not-found` (default) or `always`. `always` SHALL widen upstream 404 trap eligibility to paths not in the route table and not curated safe probes, but SHALL NOT answer locally before checking the upstream, SHALL NOT shadow a non-404 response, and SHALL NOT trap a route present in the route table.
 
 #### Scenario: Always never shadows a real route
 - **WHEN** `LESHY_DECOY_WHEN=always` and a catalog path returns upstream 200 or is in the route table
 - **THEN** the client receives the upstream response
 
 #### Scenario: Always widens 404 trapping
-- **WHEN** `LESHY_DECOY_WHEN=always` and an unmatched path returns 404
+- **WHEN** `LESHY_AGGRESSIVENESS=balanced`, `LESHY_DECOY_WHEN=always`, and an unmatched path returns 404
 - **THEN** the client receives a decoy
+
+#### Scenario: Safe probes stay 404 under always
+- **WHEN** `LESHY_AGGRESSIVENESS=safe`, `LESHY_DECOY_WHEN=always`, and `/.env` returns upstream 404
+- **THEN** the client receives the linked 404, not a fake file
 
 ### Requirement: Aggressiveness setting
 The system SHALL read `LESHY_AGGRESSIVENESS` as `safe`, `balanced` or `aggressive`, defaulting to `safe`. It SHALL reject any other value at startup and name `LESHY_AGGRESSIVENESS`.

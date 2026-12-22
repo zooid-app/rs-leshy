@@ -71,7 +71,7 @@ The system SHALL determine ownership from the current route table and check the 
 
 ### Requirement: Unmatched paths are not assumed missing
 
-When the route table is authoritative and a path matches no pattern, the system SHALL forward the request to the upstream first. It SHALL proxy any non-404 response unchanged and SHALL only consider the path trap-eligible when the upstream answers 404.
+When the route table is authoritative and a path matches no pattern, the system SHALL forward the request to the upstream first. It SHALL proxy any non-404 response unchanged and SHALL only consider the path trap-eligible when the upstream answers 404 and the active aggressiveness or `LESHY_DECOY_WHEN=always` makes it decoy-eligible.
 
 #### Scenario: New route missing from OpenAPI
 - **WHEN** the route table is loaded and the upstream answers 200 for a path not in the table

@@ -20,12 +20,12 @@ The system SHALL give each planted credential a reason to be used and an endpoin
 - **WHEN** the `Host` header has unexpected characters
 - **THEN** it is not placed in any response
 
-### Requirement: Hook endpoints are answered by leshy alone
-The system SHALL reserve the `LESHY_PREFIX` path, default `/_internal`, for the maze and hook endpoints and SHALL never forward requests under it in `decoy` and `block` mode.
+### Requirement: Hook endpoints resolve to local traps after upstream 404
+The system SHALL reserve the `LESHY_PREFIX` path, default `/_internal`, for the maze and hook endpoints. Candidate paths under it SHALL still be forwarded to the upstream first. When the upstream answers 404 and the route table does not own the path, the system SHALL answer from the local trap or hook in `decoy` and `block` mode; a non-404 or owned upstream response SHALL be proxied unchanged.
 
-#### Scenario: Hook input stays put
-- **WHEN** an agent posts to a hook endpoint
-- **THEN** the upstream receives nothing
+#### Scenario: Hook input stays local after upstream 404
+- **WHEN** an agent posts to a hook endpoint under `LESHY_PREFIX` and the upstream answers 404
+- **THEN** the upstream 404 is replaced by the local hook response and the upstream body is not returned
 
 ### Requirement: No lure is a dead end by accident
 The system SHALL have a test that follows every address named in every decoy and finds a trap behind each one that uses the public address.
