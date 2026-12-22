@@ -1,0 +1,22 @@
+## ADDED Requirements
+
+### Requirement: Security events are structured log lines
+The system SHALL write one JSON object per line to stdout with `severity`, `message`, `time`, `httpRequest`, `event` (`trap_hit`, `secret_replay` or `blocked`), `trap` where it applies and `client_ip`, with `secret_replay` at severity `ERROR` and `trap_hit` at `WARNING`.
+
+#### Scenario: Alerting on replay
+- **WHEN** a fake secret is replayed
+- **THEN** a log service can alert on `event="secret_replay"` without parsing text
+
+### Requirement: Logs cannot be forged or leak secrets
+The system SHALL escape and truncate client supplied values and SHALL NOT log authorization values, cookies, query strings or whole secrets.
+
+#### Scenario: Newline in user agent
+- **WHEN** a client value contains quotes or control characters
+- **THEN** the event is still exactly one valid JSON line
+
+### Requirement: Metrics are private by default
+The system SHALL serve Prometheus metrics and `/healthz` only on `LESHY_METRICS_LISTEN`, and not at all when unset. Metric labels SHALL NOT contain client supplied values.
+
+#### Scenario: Public port
+- **WHEN** a client requests `/metrics` on the public port
+- **THEN** the request is forwarded to the upstream

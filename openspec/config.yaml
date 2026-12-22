@@ -1,0 +1,17 @@
+schema: spec-driven
+skillsScope: project
+
+context: |
+  A security proxy that sits in the request path. Priorities in order: no new attack surface, no harm to real users, small and fast, better traps (AGENTS.md).
+  One binary. No database, third party service, admin API, dashboard or outbound call other than to the upstream.
+
+rules:
+  proposal:
+    - State what is out of scope.
+    - Name any new dependency, or say there is none.
+  design:
+    - Say what the change adds to the attack surface and how it is bounded.
+    - Say what a false positive does to a real user.
+  tasks:
+    - Each task is small enough for one reviewable PR.
+    - The last task runs the binary against a real upstream (the verify skill).

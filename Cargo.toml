@@ -1,0 +1,44 @@
+[package]
+name = "rs-leshy"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "A tiny deception reverse proxy that walks attacking agents in circles"
+publish = false
+
+[[bin]]
+name = "leshy"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+overflow-checks = true
+
+[lints.rust]
+unsafe_code = "forbid"
+rust_2018_idioms = { level = "deny", priority = -1 }
+unused_must_use = "deny"
+unused_qualifications = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+missing_errors_doc = "allow"
+must_use_candidate = "allow"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+arithmetic_side_effects = "deny"
+map_err_ignore = "deny"
+allow_attributes = "deny"
+dbg_macro = "deny"
