@@ -20,7 +20,9 @@ leshy sits between a load balancer (or the internet, behind something that termi
 
 **Decoys replace upstream 404s by default.** Taken from Aikido Sidequest. A real route is never shadowed. Cost: the upstream sees the probe, and an app that answers 200 to every path needs `LESHY_DECOY_WHEN=always`.
 
-**Stateless watermarked secrets.** A token is `nonce || issued_at || HMAC-SHA256(key, context || nonce || issued_at || client)` plus the client address encoded so the log can name who first took it. Verification needs only the key, so it survives restarts and works across instances that share `LESHY_SECRET_KEY`. Chicane uses a registry in Valkey; we accept losing cross-session linking to avoid storage. Exact byte layout and token shapes are settled in the task that implements them.
+**Stateless watermarked secrets that carry no readable data.** A token is `id || HMAC-SHA256(key, context || id)`, where `id` is random, so without the key the whole token looks random. No time or client address is encoded: an agent comparing two secrets would see such fields. The `id` is logged when the secret is handed out and again on replay, and joining the two names who first took it. Cost: that needs the first log line to still be retained. Verification needs only the key, so it survives restarts and works across instances that share `LESHY_SECRET_KEY`. Chicane uses a registry in Valkey; we accept joining in the log service to avoid storage. Exact lengths and token shapes are settled in the task that implements them.
+
+**Decoys look like this deployment, not like leshy.** Host names are believable names under `.internal`, which is reserved for private networks, each with a random part so they are unlikely to match a real host. Names, ordering and filler values are derived from the key, so deployments differ and instances sharing a key agree. `.invalid` and `.example` are not used: they announce a placeholder.
 
 **Scan headers, path and query for replays, not bodies.** Buffering bodies costs memory and latency and breaks streaming.
 
@@ -50,6 +52,7 @@ No software stays safe for 100 years untouched. What this design buys is few thi
 - [Attacker floods the flag table from many addresses] → fixed capacity, oldest evicted; detection still logs.
 - [A secret replayed inside a WebSocket frame, or a client flagged while its tunnel is open] → accepted: only the handshake is checked, and open tunnels are not cut.
 - [A quiet WebSocket is closed by the idle timeout] → applications ping, or the operator raises `LESHY_IDLE_TIMEOUT_MS`.
-- [A capable agent recognises the decoys] → accepted; a replayed secret is still caught.
+- [A capable agent recognises the decoys] → per-deployment variation makes a shared fingerprint harder, but the general shape of a compiled-in decoy stays recognisable; accepted. A secret replayed through leshy is still caught.
+- [A decoy `.internal` name matches a real host] → the random part makes it unlikely.
 - [A fake secret used directly against a third party is never seen] → accepted; only replays through leshy are detected.
 - [A legitimate crawler or scanner touches a trap] → a trap hit is a signal, not proof of an AI agent; `report` first.

@@ -26,7 +26,8 @@ Assume every byte from a client is hostile, and that nobody will patch this bina
 ## Decoys
 
 - Static or derived from an HMAC. No reflection of request content.
-- No real hostnames, company names, people or credentials. Use `.invalid` and `.example`.
+- No real company names, people or credentials. Host names are generated under `.internal` with a random part; never `.invalid` or `.example`, which give the decoy away.
+- Nothing readable inside a fake secret: no time, address or counter.
 - Always `Cache-Control: no-store`.
 - Never a payload that runs code on, or damages, the visitor's machine.
 

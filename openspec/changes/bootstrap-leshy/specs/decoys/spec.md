@@ -12,11 +12,11 @@ The system SHALL serve a decoy for a trap path only when the upstream answers 40
 - **THEN** the client receives a fake `.env` with status 200
 
 ### Requirement: Decoys are harmless and uncacheable
-The system SHALL build decoys without any real credential, real hostname or reflected request content, and send them with `Cache-Control: no-store`.
+The system SHALL build decoys without any real credential, publicly resolvable hostname or reflected request content, and send them with `Cache-Control: no-store`.
 
 #### Scenario: Fake env file
 - **WHEN** a `.env` decoy is served
-- **THEN** every host in it ends in `.invalid` or `.example` and the response is not cacheable
+- **THEN** every host in it is a generated name under `.internal` and the response is not cacheable
 
 ### Requirement: The maze never ends
 The system SHALL generate maze pages that link to further maze pages, the same content for the same path and key, without storing them.
@@ -38,3 +38,14 @@ The system SHALL add a `Link` header pointing into the maze to upstream response
 #### Scenario: Default
 - **WHEN** breadcrumbs are not configured
 - **THEN** upstream responses gain no header
+
+### Requirement: Decoys differ between deployments
+The system SHALL derive decoy host names, ordering and filler values from the key, and SHALL NOT use names reserved for documentation or testing.
+
+#### Scenario: Different keys
+- **WHEN** two deployments with different keys serve a `.env` decoy
+- **THEN** their host names and layout values differ
+
+#### Scenario: Shared key
+- **WHEN** two instances share a key
+- **THEN** they derive the same host names and layout

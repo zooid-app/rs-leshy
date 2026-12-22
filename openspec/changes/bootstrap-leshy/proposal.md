@@ -6,7 +6,7 @@ Autonomous agents now probe applications for secrets and weak routes. Blocking t
 
 - A Rust reverse proxy, `leshy`, configured only by `LESHY_*` environment variables.
 - Built-in traps: fake `.env`, git config, API description, database dump and an endless maze.
-- Fake secrets watermarked with an HMAC, recognised when replayed, with no storage.
+- Fake secrets watermarked with an HMAC, recognised when replayed, with no storage and no readable data inside.
 - Response modes `report`, `decoy` and `block`.
 - JSON logs that cloud log services can alert on, and optional Prometheus metrics.
 

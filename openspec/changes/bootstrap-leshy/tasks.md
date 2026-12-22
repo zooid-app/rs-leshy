@@ -14,8 +14,8 @@
 ## 3. Deception
 
 - [ ] 3.1 Verdict function: mode, decoy-when, disabled traps, flags
-- [ ] 3.2 Watermarked secrets: settle the byte layout in design.md, mint, verify, scan
-- [ ] 3.3 Decoy bodies and the maze
+- [ ] 3.2 Watermarked secrets: settle lengths and shapes in design.md, mint, verify, scan
+- [ ] 3.3 Decoy bodies with key-derived names and layout, and the maze
 - [ ] 3.4 Flag table and block mode, including the cross-site and private peer rules
 - [ ] 3.5 Breadcrumb header
 

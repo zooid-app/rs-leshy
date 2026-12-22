@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Security events are structured log lines
-The system SHALL write one JSON object per line to stdout with `severity`, `message`, `time`, `httpRequest`, `event` (`trap_hit`, `secret_replay` or `blocked`), `trap` where it applies and `client_ip`, with `secret_replay` at severity `ERROR` and `trap_hit` at `WARNING`.
+The system SHALL write one JSON object per line to stdout with `severity`, `message`, `time`, `httpRequest`, `event` (`trap_hit`, `secret_replay` or `blocked`), `trap` where it applies, `token_ids` for every fake secret handed out or replayed, and `client_ip`, with `secret_replay` at severity `ERROR` and `trap_hit` at `WARNING`.
 
 #### Scenario: Alerting on replay
 - **WHEN** a fake secret is replayed
