@@ -153,15 +153,14 @@ The results below are the latest benchmark run on the shared 4-vCPU Linux worksp
 
 | Workload | Direct to app | Through leshy | Effect |
 | --- | --- | --- | --- |
-| Sequential `GET /index.html` (2 KB) | p50 0.073 ms, p95 0.090 ms | p50 0.150 ms, p95 0.251 ms | +0.077 ms added p50, +0.161 ms added p95 |
-| 16 connections, 2 KB page | 22,742 rps, p95 1.518 ms, p99 2.016 ms | 17,905 rps, p95 1.871 ms, p99 2.724 ms | 78.7% of direct throughput; 89.1 µs leshy CPU per request |
-| 16 connections, 2 KB page, optional switches on | 22,742 rps | 17,396 rps | 76.5% of direct throughput; 90.6 µs CPU per request |
-| 16 connections, 64 KB page | 734.56 MB/s, p95 2.647 ms, p99 3.433 ms | 596.94 MB/s, p95 3.470 ms, p99 4.652 ms | 81.3% of direct throughput; 133.4 µs leshy CPU per 64 KB page |
-| 16 connections, 2 KB page, 1,000 extra route patterns | 22,742 rps | 14,639 rps, p95 2.334 ms, p99 3.277 ms | 64.4% of direct throughput; 132.2 µs CPU per request; +0.156 ms sequential p50 |
-| 16 connections, safe-default `GET /.env` 404 | 23,035 rps | 16,095 rps, p95 2.011 ms, p99 2.805 ms | 69.9% of direct throughput; 115.9 µs CPU per request; +0.177 ms sequential p50 |
+| Sequential `GET /index.html` (2 KB) | p50 0.052 ms, p95 0.146 ms | p50 0.148 ms, p95 0.342 ms | +0.096 ms added p50, +0.196 ms added p95 |
+| 16 connections, 2 KB page | 22,672 rps, p95 1.523 ms, p99 2.070 ms | 16,287 rps, p95 2.013 ms, p99 3.121 ms | 71.8% of direct throughput; 98.2 µs leshy CPU per request |
+| 16 connections, 2 KB page, optional switches on | 22,672 rps | 15,699 rps | 69.2% of direct throughput; 101.0 µs CPU per request |
+| 16 connections, 64 KB page | 702.72 MB/s, p95 2.748 ms, p99 3.572 ms | 561.92 MB/s, p95 3.746 ms, p99 4.984 ms | 80.0% of direct throughput; 145.5 µs leshy CPU per 64 KB page |
+| 16 connections, 2 KB page, 1,000 extra route patterns | 22,672 rps | 14,154 rps, p95 2.475 ms, p99 3.931 ms | 62.4% of direct throughput; 132.5 µs CPU per request; +0.124 ms sequential p50 |
+| 16 connections, safe-default `GET /.env` 404 | 22,667 rps | 14,855 rps, p95 2.231 ms, p99 3.813 ms | 65.5% of direct throughput; 121.0 µs CPU per request; +0.107 ms sequential p50 |
 
-Added latency figures are the run's direct-through differences. The optional-switches pass enables `LESHY_BREADCRUMBS`, `LESHY_INJECT_LINKS`, `LESHY_TARPIT_MS=250`, `LESHY_DISRUPTION` and `LESHY_SHADOW_WRITES` for an ordinary browser request; it does not add an artificial delay to the real route. The route-table pass starts with 1,002 configured patterns and requests `/assets/module-999/asset.js` through the 1,000-pattern `/assets` bucket, so route-table lookup is exercised on every request. The safe-default pass proxies an upstream 404 for `/.env`, checks that the response carries the honeypot `Link` header and the original 404 body, and verifies that no fake file is served. The latest run measured 1.4 MB startup RSS, 3.7 MB startup RSS with the route table loaded, about 7.8 MB steady RSS after the 16-connection runs, 9.4 MB peak RSS, 264 KB repeat RSS growth, and a 1,769,960 byte stripped GNU release binary; all benchmark budgets passed.
-
+Added latency figures are the run's direct-through differences. The optional-switches pass enables `LESHY_BREADCRUMBS`, `LESHY_INJECT_LINKS`, `LESHY_TARPIT_MS=250`, `LESHY_DISRUPTION` and `LESHY_SHADOW_WRITES` for an ordinary browser request; it does not add an artificial delay to the real route. The route-table pass starts with 1,002 configured patterns and requests `/assets/module-999/asset.js` through the 1,000-pattern `/assets` bucket, so route-table lookup is exercised on every request. The safe-default pass proxies an upstream 404 for `/.env`, checks that the response carries the honeypot `Link` header and the original 404 body, and verifies that no fake file is served. The latest run measured 1.4 MB startup RSS, 3.7 MB startup RSS with the route table loaded, about 7.7 MB steady RSS after the 16-connection runs, 9.1 MB peak RSS, 0 KB repeat RSS growth, and a 1,776,584 byte stripped GNU release binary; all benchmark budgets passed.
 Reproduce the benchmark with `make bench` (or `./scripts/bench.sh`); `./scripts/measure.sh` remains the smaller single-connection check. Full methodology and budget notes are in [`docs/measurements.md`](docs/measurements.md).
 
 ## Development and verification
@@ -175,7 +174,7 @@ python3 scripts/agent-run.py
 ./scripts/measure.sh
 ```
 
-`make scenarios` builds the release binary and runs 370 individually named deterministic scenarios against local upstream fixtures and intentionally broken leshy instances, with `python3 scripts/scenarios.py --list` printing the catalog. `scripts/verify.sh` runs the release binary between a local upstream and curl for each strategy on and off, including configured route ownership, a private OpenAPI source on a separate port, dynamic 404/200/404 behavior and upstream-first traps. Rules for people and agents are in [`AGENTS.md`](AGENTS.md).
+`make scenarios` builds the release binary and runs 378 individually named deterministic scenarios against local upstream fixtures and intentionally broken leshy instances, with `python3 scripts/scenarios.py --list` printing the catalog. `scripts/verify.sh` runs the release binary between a local upstream and curl for each strategy on and off, including configured route ownership, a private OpenAPI source on a separate port, dynamic 404/200/404 behavior and upstream-first traps. Rules for people and agents are in [`AGENTS.md`](AGENTS.md).
 
 ## Inspired by
 

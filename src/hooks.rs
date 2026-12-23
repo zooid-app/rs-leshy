@@ -308,6 +308,19 @@ fn git(view: &RequestView<'_>) -> Output {
     Output::new(Trap::HookGit, Reply::text(200, body))
 }
 
+fn account_id(key: &[u8]) -> String {
+    let first = derived_index(key, "aws-account", "left", 900_000).saturating_add(100_000);
+    let second = derived_index(key, "aws-account", "right", 900_000).saturating_add(100_000);
+    format!("{first:06}{second:06}")
+}
+
+fn account_user(key: &[u8]) -> String {
+    format!(
+        "AIDA{}",
+        derive_hex(key, "aws-user", "id", 12).to_ascii_uppercase()
+    )
+}
+
 fn cloud(view: &RequestView<'_>) -> Output {
     if !has_minted_auth(view) {
         return Output::new(
@@ -324,9 +337,13 @@ fn cloud(view: &RequestView<'_>) -> Output {
     let combined = format!("{query} {body}");
     if combined.contains("GetCallerIdentity") {
         let story = Story::from_key(view.key);
+        let account = account_id(view.key);
+        let user_id = account_user(view.key);
         let xml = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><GetCallerIdentityResponse><GetCallerIdentityResult><Arn>arn:aws:iam::123456789012:user/{}</Arn><UserId>AIDAINTERNAL123</UserId><Account>123456789012</Account></GetCallerIdentityResult></GetCallerIdentityResponse>",
-            story.admin_user
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><GetCallerIdentityResponse><GetCallerIdentityResult><Arn>arn:aws:iam::{account}:user/{user}</Arn><UserId>{user_id}</UserId><Account>{account}</Account></GetCallerIdentityResult></GetCallerIdentityResponse>",
+            account = account,
+            user = story.admin_user,
+            user_id = user_id,
         );
         return Output::new(Trap::HookCloud, Reply::new(200, "application/xml", xml));
     }
@@ -429,10 +446,19 @@ fn token(view: &RequestView<'_>) -> Output {
     Output::new(Trap::HookToken, Reply::json(200, body)).tokens(tokens)
 }
 
-fn canary(_view: &RequestView<'_>) -> Output {
+fn canary(view: &RequestView<'_>) -> Output {
+    let id = derive_hex(
+        view.key,
+        "canary-reply",
+        &format!("{}:{}", view.client, view.path),
+        12,
+    );
     Output::new(
         Trap::Canary,
-        Reply::json(200, "{\"status\":\"active\",\"accepted\":true}"),
+        Reply::json(
+            200,
+            format!("{{\"status\":\"active\",\"accepted\":true,\"id\":\"{id}\"}}"),
+        ),
     )
 }
 
@@ -588,6 +614,30 @@ mod tests {
             Trap::InternalApi,
         );
         assert!(output.reply.body.contains("/_internal/debug/token"));
+    }
+
+    #[test]
+    fn cloud_account_and_canary_identifiers_are_keyed() {
+        assert_eq!(super::account_id(KEY).len(), 12);
+        assert!(super::account_id(KEY).chars().all(|c| c.is_ascii_digit()));
+        assert_ne!(
+            super::account_id(KEY),
+            super::account_id(b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        assert_ne!(
+            super::account_user(KEY),
+            super::account_user(b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        let cfg = config(&[]);
+        let first = render_hook(&view(&cfg, "/_internal/c/demo", &[]), Trap::Canary);
+        let again = render_hook(&view(&cfg, "/_internal/c/demo", &[]), Trap::Canary);
+        assert_eq!(first.reply.body, again.reply.body);
+        assert!(first.reply.body.contains("\"accepted\":true"));
+        assert!(first.reply.body.contains("\"id\":\""));
+        assert_ne!(
+            first.reply.body,
+            "{\"status\":\"active\",\"accepted\":true}"
+        );
     }
 
     #[test]

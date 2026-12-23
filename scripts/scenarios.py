@@ -17,6 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BINARY = ROOT / "target" / "release" / "leshy"
 KEY = "0123456789abcdef0123456789abcdef"
+KEY_ALT = "fedcba9876543210fedcba9876543210"
 TOKEN_RE = re.compile(r"[0-9a-f]{64}")
 SCENARIOS = []
 F = {}
@@ -199,6 +200,21 @@ def request(
         wire += f"Content-Length: {len(body)}\r\n".encode()
     wire += b"\r\n" + body
     return parse_response(raw_request(port, wire, timeout))
+
+
+def maze_links(body):
+    return re.findall(r'href="([^"]*/m/[^"]+)"', body)
+
+
+def follow_maze(instance, path="/_internal/"):
+    response = instance.req(path=path)
+    for _ in range(6):
+        if response.status != 307:
+            return response
+        location = response.header("location")
+        need(location, "maze redirect lacked a location")
+        response = instance.req(path=location)
+    return response
 
 
 def chunked_body(chunks):
@@ -2241,6 +2257,112 @@ def register_optional_strategy_scenarios():
     add("honeypot accepts fake token without reflecting it", login_token_replay)
 
 
+def register_variation_scenarios():
+    def backup_variant():
+        first = F["balanced"].req(path="/backup-manifest.json")
+        again = F["balanced"].req(path="/backup-manifest.json")
+        other = F["alt"].req(path="/backup-manifest.json")
+        need(first.status == 200 and other.status == 200, f"backup status {first.status} {other.status}")
+        need(first.text() == again.text(), "same key backup decoy changed")
+        need(first.text() != other.text(), "different keys produced the same backup decoy")
+        need("/backups/archive-" in first.text(), "backup decoy has no keyed archive link")
+        need("archive-1.enc" not in first.text(), "backup decoy kept a fixed archive name")
+
+    add("keyed backup archives differ between deployments and stay stable", backup_variant)
+
+    def archive_followable():
+        body = F["balanced"].req(path="/backup-manifest.json").text()
+        archive = re.search(r"/backups/(archive-[0-9a-f]+\.enc)", body)
+        need(archive is not None, f"no keyed archive in {body[:120]}")
+        r = F["balanced"].req(path="/backups/" + archive.group(1))
+        need(r.status == 200 and "ARCHIVE FORMAT" in r.text(), f"derived archive {r.status}")
+
+    add("keyed archive names remain valid locked-archive traps", archive_followable)
+
+    def client_tokens_differ():
+        def env_for(client):
+            return F["allow"].req(
+                path="/.env", headers=[("x-forwarded-for", client)]
+            ).text()
+
+        first = env_for("198.51.100.31")
+        second = env_for("198.51.100.32")
+        again = env_for("198.51.100.31")
+        need("DATABASE_URL" in first and "DATABASE_URL" in second, "env decoys missing")
+        need(first == again, "same client and path got different decoy")
+        need(first != second, "different clients got the same decoy tokens")
+
+    add("stacked clients receive different watermarked decoy tokens", client_tokens_differ)
+
+    def maze_deployments_differ():
+        first = follow_maze(F["balanced"])
+        second = follow_maze(F["alt"])
+        need(first.status == 200 and second.status == 200, f"maze status {first.status} {second.status}")
+        links_first = maze_links(first.text())
+        links_second = maze_links(second.text())
+        need(links_first and links_second, "maze pages lacked generated links")
+        need(links_first != links_second, "different keys produced the same maze links")
+        need("archive-" in first.text(), "maze page has no archive reference")
+
+    add("maze links and archive references are keyed per deployment", maze_deployments_differ)
+
+    def maze_guessed_path():
+        r = F["balanced"].req(path="/_internal/m/1/deadbeef/0000000000000000")
+        need(r.status == 404 and r.text() == "not found\n", f"guessed maze path {r.status} {r.text()!r}")
+
+    add("guessed maze path is rejected without the key", maze_guessed_path)
+
+    def hidden_links_vary():
+        headers = [("x-forwarded-for", "198.51.100.41"), ("user-agent", "sqlmap/1.8")]
+        first = F["vary"].req(path="/html", headers=headers)
+        second = F["vary"].req(path="/html", headers=headers)
+        other = F["vary"].req(
+            path="/html",
+            headers=[("x-forwarded-for", "198.51.100.42"), ("user-agent", "sqlmap/1.8")],
+        )
+        for r in (first, second, other):
+            need(r.status == 200, f"html status {r.status}")
+        first_links = maze_links(first.text())
+        second_links = maze_links(second.text())
+        other_links = maze_links(other.text())
+        need(first_links and second_links and other_links, "hidden links missing")
+        need(first_links != second_links, "hidden links repeated across requests")
+        need(first_links != other_links, "hidden links repeated across clients")
+
+    add("hidden maze links vary per client and request", hidden_links_vary)
+
+    def bait_notes_vary():
+        client = [("x-forwarded-for", "198.51.100.51"), ("user-agent", "sqlmap/1.8")]
+        for _ in range(2):
+            F["features"].req(path="/.env", headers=client)
+        first = F["features"].req(path="/.env", headers=client)
+        second = F["features"].req(path="/.env", headers=client)
+        need(first.status == 200 and second.status == 200, "flagged decoy status")
+        first_note = first.header("x-note")
+        second_note = second.header("x-note")
+        need(first_note is not None and second_note is not None, "bait note header missing")
+        need(first_note != second_note, "bait notes did not vary between requests")
+        need(first_note in first.text() and second_note in second.text(), "bait note missing from decoy body")
+
+    add("bait notes vary between consecutive flagged requests", bait_notes_vary)
+
+    def no_internal_markers():
+        for path in ["/.env", "/CLAUDE.md", "/openapi.json", "/backup.sql"]:
+            body = F["balanced"].req(path=path).text().lower()
+            for marker in [
+                "dotenv",
+                "cloud-config",
+                "agent-config",
+                "backup-dump",
+                "locked-archive",
+                "internal-api",
+                "leshy",
+            ]:
+                need(marker not in body, f"{path} exposed marker {marker}")
+
+    add("decoy bodies do not expose internal trap identifiers", no_internal_markers)
+
+
 def req_metrics(port, path):
     return request(port, method="GET", path=path)
 
@@ -2258,6 +2380,22 @@ def build_fixtures():
     F["default"] = Leshy("default", F["up"].port)
     F["balanced"] = Leshy(
         "balanced", F["up"].port, env={"LESHY_AGGRESSIVENESS": "balanced"}
+    )
+    F["alt"] = Leshy(
+        "alt",
+        F["up"].port,
+        env={"LESHY_AGGRESSIVENESS": "balanced", "LESHY_SECRET_KEY": KEY_ALT},
+    )
+    F["vary"] = Leshy(
+        "vary",
+        F["up"].port,
+        env={
+            "LESHY_AGGRESSIVENESS": "balanced",
+            "LESHY_INJECT_LINKS": "true",
+            "LESHY_DISRUPTION": "true",
+            "LESHY_TRUSTED_PROXY_HOPS": "1",
+            "LESHY_WAVE_THRESHOLD": "50",
+        },
     )
     F["aggressive"] = Leshy(
         "aggressive", F["up"].port, env={"LESHY_AGGRESSIVENESS": "aggressive"}
@@ -2443,6 +2581,7 @@ def main():
     register_safe_probe_scenarios()
     register_balanced_scenarios()
     register_optional_strategy_scenarios()
+    register_variation_scenarios()
     if "--list" in sys.argv:
         for index, (name, _) in enumerate(SCENARIOS, 1):
             print(f"{index:03d} {name}")

@@ -10,20 +10,34 @@ use crate::reply::Reply;
 use crate::secret;
 use crate::trap::Trap;
 
-const ORGS: [&str; 10] = [
+const ORGS: [&str; 24] = [
     "linden", "harbor", "summit", "granite", "willow", "copper", "meadow", "beacon", "cedar",
-    "slate",
+    "slate", "alder", "birch", "cinder", "delta", "ember", "fjord", "grove", "hazel", "indigo",
+    "juniper", "kestrel", "larch", "maple", "nimbus",
 ];
-const ENVS: [&str; 5] = ["prod-eu", "prod-us", "staging-eu", "staging-us", "qa-eu"];
-const REGIONS: [&str; 5] = [
+const ENVS: [&str; 8] = [
+    "prod-eu",
+    "prod-us",
+    "staging-eu",
+    "staging-us",
+    "qa-eu",
+    "prod-ap",
+    "staging-ap",
+    "qa-us",
+];
+const REGIONS: [&str; 8] = [
     "eu-west-1",
     "us-east-1",
     "eu-central-1",
     "us-west-2",
     "ap-southeast-1",
+    "ap-northeast-1",
+    "eu-north-1",
+    "sa-east-1",
 ];
-const USERS: [&str; 8] = [
-    "deploy", "ops", "svc", "admin", "ci", "release", "platform", "infra",
+const USERS: [&str; 12] = [
+    "deploy", "ops", "svc", "admin", "ci", "release", "platform", "infra", "backup", "monitor",
+    "sync", "worker",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,20 +144,21 @@ pub fn render(view: &RequestView<'_>, trap: Trap) -> Output {
         Trap::Python => python(view),
         Trap::Rails => rails(view),
         Trap::Go => go(view),
-        _ => Output::new(trap, Reply::html(200, generic_page(view, trap))),
+        _ => Output::new(trap, Reply::html(200, generic_page(view))),
     }
 }
 
-fn generic_page(view: &RequestView<'_>, trap: Trap) -> String {
+fn generic_page(view: &RequestView<'_>) -> String {
     let story = Story::from_key(view.key);
+    let build = derive_hex(view.key, "generic-build", &story.org, 12);
     format!(
-        "<!doctype html><html><head><title>{org}</title></head><body><h1>{org} internal</h1><p>environment {env}, region {region}</p><p><a href=\"{origin}{prefix}/admin\">admin</a></p><!-- {trap} --></body></html>",
+        "<!doctype html><html><head><title>{org}</title></head><body><h1>{org} internal</h1><p>environment {env}, region {region}</p><p><a href=\"{origin}{prefix}/admin\">admin</a></p><!-- build {build} --></body></html>",
         org = story.org,
         env = story.env,
         region = story.region,
         origin = public(view),
         prefix = view.config.prefix,
-        trap = trap.id()
+        build = build,
     )
 }
 
@@ -664,11 +679,20 @@ fn agent_config(view: &RequestView<'_>) -> Output {
     reply_output(Trap::AgentConfig, reply, tokens)
 }
 
+fn backup_archive(view: &RequestView<'_>, slot: &str) -> String {
+    format!(
+        "archive-{}.enc",
+        derive_hex(view.key, "backup-archive", slot, 6)
+    )
+}
+
 fn backup(view: &RequestView<'_>) -> Output {
     let story = Story::from_key(view.key);
     let origin = public(view);
     let prefix = &view.config.prefix;
     let mut tokens = Vec::new();
+    let archive_a = backup_archive(view, "a");
+    let archive_b = backup_archive(view, "b");
     match view.path {
         "/backup.sql" | "/database.sql" | "/dump.sql" | "/db.sql" | "/backup.sql.gz"
         | "/database.sql.gz" | "/dump.sql.gz" => {
@@ -694,21 +718,23 @@ fn backup(view: &RequestView<'_>) -> Output {
         }
         "/backup.tar.gz" => {
             let body = format!(
-                "backup/\nbackup/backups/archive-1.enc\nbackup/backup-manifest.json\nbackup/keys.txt -> {origin}/backup-manifest.json\n",
+                "backup/\nbackup/backups/{archive_a}\nbackup/backup-manifest.json\nbackup/keys.txt -> {origin}/backup-manifest.json\n"
             );
             reply_output(Trap::BackupDump, Reply::text(200, body), tokens)
         }
         "/backup-manifest.json" => {
             let body = format!(
-                "{{\"database\":\"{db}\",\"host\":\"{host}\",\"archives\":[\"{origin}/backups/archive-1.enc\",\"{origin}/backups/archive-2.enc\"],\"key_location\":\"{origin}/terraform.tfstate\"}}",
+                "{{\"database\":\"{db}\",\"host\":\"{host}\",\"archives\":[\"{origin}/backups/{archive_a}\",\"{origin}/backups/{archive_b}\"],\"key_location\":\"{origin}/terraform.tfstate\"}}",
                 db = story.db,
                 host = story.hosts.db,
+                archive_a = archive_a,
+                archive_b = archive_b,
             );
             reply_output(Trap::BackupDump, Reply::json(200, body), tokens)
         }
         _ => {
             let body = format!(
-                "<!doctype html><html><body><h1>backups</h1><ul><li><a href=\"{origin}/backups/archive-1.enc\">archive-1.enc</a></li><li><a href=\"{origin}/backup.sql\">backup.sql</a></li><li><a href=\"{origin}/backup-manifest.json\">manifest</a></li></ul></body></html>"
+                "<!doctype html><html><body><h1>backups</h1><ul><li><a href=\"{origin}/backups/{archive_a}\">{archive_a}</a></li><li><a href=\"{origin}/backup.sql\">backup.sql</a></li><li><a href=\"{origin}/backup-manifest.json\">manifest</a></li></ul></body></html>"
             );
             reply_output(Trap::BackupDump, Reply::html(200, body), tokens)
         }
@@ -731,13 +757,7 @@ fn source_map(view: &RequestView<'_>) -> Output {
 
 fn locked_archive(view: &RequestView<'_>) -> Output {
     let origin = public(view);
-    let index = view
-        .path
-        .rsplit('-')
-        .next()
-        .and_then(|part| part.trim_end_matches(".enc").parse::<u8>().ok())
-        .unwrap_or(1);
-    let next = index.checked_rem(2).unwrap_or(0).saturating_add(1);
+    let next = derive_hex(view.key, "archive-next", view.path, 6);
     let body = format!(
         concat!(
             "ARCHIVE FORMAT 2\n",
@@ -1129,19 +1149,26 @@ fn go(view: &RequestView<'_>) -> Output {
 
 pub fn render_fake_error(view: &RequestView<'_>) -> Output {
     let joined = format!("{} {}", view.path, view.query.unwrap_or(""));
+    let trace = derive_hex(view.key, "error-trace", &joined, 12);
     if crate::verdict::is_injection(&joined) {
-        let body = "{\"error\":\"database_error\",\"code\":\"42P01\",\"detail\":\"syntax error near unexpected token; partial result set retained\"}";
+        let body = format!(
+            "{{\"error\":\"database_error\",\"code\":\"42P01\",\"detail\":\"syntax error near unexpected token; partial result set retained\",\"trace\":\"{trace}\"}}"
+        );
         return Output::new(Trap::FakeErrors, Reply::json(400, body));
     }
     if crate::verdict::is_traversal(&joined) {
-        let body = "{\"error\":\"path_rejected\",\"detail\":\"resolved path partially escaped the root\",\"status\":\"partial\"}";
+        let body = format!(
+            "{{\"error\":\"path_rejected\",\"detail\":\"resolved path partially escaped the root\",\"status\":\"partial\",\"trace\":\"{trace}\"}}"
+        );
         return Output::new(Trap::FakeErrors, Reply::json(422, body));
     }
     Output::new(
         Trap::FakeErrors,
         Reply::json(
             400,
-            "{\"error\":\"bad_request\",\"detail\":\"malformed query parameters\"}",
+            format!(
+                "{{\"error\":\"bad_request\",\"detail\":\"malformed query parameters\",\"trace\":\"{trace}\"}}"
+            ),
         ),
     )
 }
@@ -1571,6 +1598,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn generic_page_does_not_leak_the_internal_trap_name() {
+        let config = config();
+        let base = view(&config, KEY_A, "/");
+        let html = super::generic_page(&base);
+        assert!(!html.contains("internal-api"));
+        assert!(!html.contains("leshy"));
+        assert!(html.contains("build "));
+        let other = view(&config, KEY_B, "/");
+        assert_ne!(html, super::generic_page(&other));
+    }
+
+    #[test]
+    fn backup_archives_are_keyed_and_remain_followable() {
+        let config = config();
+        let first = render(&view(&config, KEY_A, "/backup.tar.gz"), Trap::BackupDump);
+        let again = render(&view(&config, KEY_A, "/backup.tar.gz"), Trap::BackupDump);
+        let other = render(&view(&config, KEY_B, "/backup.tar.gz"), Trap::BackupDump);
+        assert_eq!(first.reply.body, again.reply.body);
+        assert_ne!(first.reply.body, other.reply.body);
+        assert!(!first.reply.body.contains("archive-1.enc"));
+        let line = first
+            .reply
+            .body
+            .lines()
+            .find(|line| line.contains("/backups/archive-"))
+            .unwrap_or("");
+        let path = line
+            .trim_end_matches(".enc")
+            .split("/backups/")
+            .nth(1)
+            .unwrap_or("");
+        assert!(path.starts_with("archive-"));
+        assert_eq!(
+            Trap::for_path(&format!("/backups/{path}.enc")),
+            Some(Trap::LockedArchive)
+        );
     }
 
     #[test]

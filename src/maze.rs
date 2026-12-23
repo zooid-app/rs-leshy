@@ -129,12 +129,14 @@ fn page_html(view: &RequestView<'_>, key: &[u8], depth: u8, seed: &str, story: &
         let _ = write!(links, "<li><a href=\"{path}\">{label}</a></li>");
     }
     let home = root_path(prefix);
+    let archive = derive_hex(key, "maze-archive", &format!("{depth}:{seed}"), 6);
     let block = format!(
-        "<pre>node={host}\nenvironment={env}\nregion={region}\narchive={prefix}/backups/archive-1.enc\n</pre>",
+        "<pre>node={host}\nenvironment={env}\nregion={region}\narchive={prefix}/backups/archive-{archive}.enc\n</pre>",
         host = story.hosts.api,
         env = story.env,
         region = story.region,
-        prefix = prefix
+        prefix = prefix,
+        archive = archive,
     );
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"robots\" content=\"noindex, nofollow\"><title>{title}</title></head><body><h1>{title}</h1><p>{prose}</p>{block}<ul>{links}</ul><p><a href=\"{home}\">index</a></p></body></html>"
@@ -333,9 +335,19 @@ fn insert_before(text: &str, needle: &str, insertion: &str) -> Option<String> {
 pub fn inject_links(html: &str, prefix: &str, key: &[u8], client: &str, seq: u64) -> String {
     let seed = derive_hex(key, "maze-link", &format!("{client}:{seq}"), 8);
     let path = maze_path(prefix, key, 1, &seed);
+    let labels = [
+        "archive", "index", "manifest", "snapshot", "report", "listing", "cluster", "registry",
+    ];
+    let label_index = derived_index(
+        key,
+        "maze-link-label",
+        &format!("{client}:{seq}"),
+        labels.len(),
+    );
+    let label = labels.get(label_index).copied().unwrap_or("index");
     let head_link = format!("<link rel=\"nofollow\" href=\"{path}\">");
     let anchor = format!(
-        "<a href=\"{path}\" rel=\"nofollow\" style=\"display:none\">index</a><!-- internal index: {path} -->"
+        "<a href=\"{path}\" rel=\"nofollow\" style=\"display:none\">{label}</a><!-- {label}: {path} -->"
     );
     let text =
         insert_before(html, "</head>", &head_link).unwrap_or_else(|| format!("{head_link}{html}"));
@@ -455,16 +467,20 @@ mod tests {
     }
 
     #[test]
-    fn injected_links_point_to_valid_maze_pages() {
+    fn injected_links_point_to_valid_maze_pages_and_vary() {
         let html = "<html><head><title>x</title></head><body>ok</body></html>";
         let injected = inject_links(html, "/_internal", KEY, "203.0.113.1", 5);
         assert!(injected.contains("nofollow"));
-        assert!(injected.contains("<!-- internal index: /_internal/m/1/"));
+        assert!(injected.contains("<!-- "));
         let path = injected
-            .split("<!-- internal index: ")
+            .split("href=\"")
             .nth(1)
-            .and_then(|rest| rest.split(" -->").next())
+            .and_then(|rest| rest.split('"').next())
             .unwrap();
         assert!(validate_maze_path(KEY, "/_internal", path).is_some());
+        let next = inject_links(html, "/_internal", KEY, "203.0.113.1", 6);
+        assert_ne!(injected, next);
+        let other = inject_links(html, "/_internal", KEY, "203.0.113.2", 5);
+        assert_ne!(injected, other);
     }
 }

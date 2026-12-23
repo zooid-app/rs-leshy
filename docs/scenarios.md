@@ -16,6 +16,7 @@
 | Modes and optional actions | Report mode is byte-for-byte; aggressive fallback, safe defaults, block flags and TTL, cross-site protection, loopback protection, shadow upstream, isolation, shadow writes, protected writes, sequences, breadcrumbs, HTML link injection, tarpit and custom prefixes |
 | Failure handling | Unreachable, malformed, closed, slow-header, slow-body and truncated upstreams return 502 or 504 promptly and later requests recover |
 | WebSockets and concurrency | Upgrade, tunnel echo, refusal status, h2c stripping, idle close, 16 concurrent real requests, 12 concurrent POST body integrity |
+| Anti-learning variation | Keyed backup archives, cloud account identifiers, MCP resource URIs and maze links differ across keys; decoy tokens differ per client; hidden links and bait notes differ per request; internal trap identifiers never appear in decoy bodies |
 | Telemetry and lures | Public `/metrics` and `/healthz` are not intercepted; the metrics listener serves counters and health; MCP ping and fake-token sign-in work without reflection |
 
 ## Fixtures
