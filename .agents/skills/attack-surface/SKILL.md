@@ -33,6 +33,13 @@ Assume every byte from a client is hostile, and that nobody will patch this bina
 - Always `Cache-Control: no-store`.
 - Never a payload that runs code on, or damages, the visitor's machine.
 
+## Dashboard
+
+- Off unless `LESHY_DASHBOARD_LISTEN` is set and never on the public port.
+- Read only: GET and HEAD, no auth, no forms, no query parameters that change anything, no mutations.
+- Escaped and truncated client fields, fixed templates, bounded rows, CSP with no scripts, `no-store`.
+- No secrets, bodies, cookies or query strings in the ring.
+
 ## Dependencies
 
 The allowlist in `scripts/checks.sh` is the whole list. Adding to it needs the human, default features off, and a sentence in the change's design saying why writing it ourselves is worse. Do not hand-roll cryptography to avoid a dependency.

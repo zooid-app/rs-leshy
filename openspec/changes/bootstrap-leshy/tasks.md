@@ -6,68 +6,84 @@
 
 ## 2. Proxy
 
-- [ ] 2.1 Forward HTTP/1.1 with hyper: header hygiene, streaming, graceful shutdown on SIGTERM
-- [ ] 2.2 Timeouts and limits, with tests against a slow and a hostile client and upstream
-- [ ] 2.3 Client address from the peer and trusted hops
-- [ ] 2.4 WebSocket pass-through, with tests for a refused handshake and an `h2c` upgrade
+- [x] 2.1 Forward HTTP/1.1 with hyper: header hygiene, streaming, graceful shutdown on SIGTERM
+- [x] 2.2 Timeouts and limits, with tests against a slow and a hostile client and upstream
+- [x] 2.3 Client address from the peer and trusted hops
+- [x] 2.4 WebSocket pass-through, with tests for a refused handshake and an `h2c` upgrade
 
 ## 3. Deception
 
-- [ ] 3.1 Verdict function: mode, decoy-when, disabled traps, flags
-- [ ] 3.2 Watermarked secrets: settle lengths and shapes in design.md, mint, verify, scan
-- [ ] 3.3 Decoy bodies with key-derived names and layout, and the maze
-- [ ] 3.4 Flag table and block mode, including the cross-site and private peer rules
-- [ ] 3.5 Breadcrumb header
-- [ ] 3.6 `leshy lures`
+- [x] 3.1 Verdict function: mode, decoy-when, disabled traps, flags
+- [x] 3.2 Watermarked secrets: settle lengths and shapes in design.md, mint, verify, scan
+- [x] 3.3 Decoy bodies with key-derived names and layout, and the maze
+- [x] 3.4 Flag table and block mode, including the cross-site and private peer rules
+- [x] 3.5 Breadcrumb header
+- [x] 3.6 `leshy lures`
 
 ## 4. Operate (before the strategies below)
 
-- [ ] 4.1 JSON events, with escaping tests
-- [ ] 4.2 Metrics and health listener
+- [x] 4.1 JSON events, with escaping tests
+- [x] 4.2 Metrics and health listener
 - [ ] 4.3 Alerting guide: GCP log-based alert and Prometheus rule, tried for real
-- [ ] 4.4 Static musl build, scratch image, cargo-deny in CI
-- [ ] 4.5 Measure added latency, memory and binary size; publish the numbers
-- [ ] 4.6 Run the binary against a real upstream (verify skill)
+- [x] 4.4 Static musl build, scratch image, cargo-deny in CI
+- [x] 4.5 Measure added latency, memory and binary size; publish the numbers
+- [x] 4.6 Run the binary against a real upstream (verify skill)
 
 ## 5. Detection
 
-- [ ] 5.1 Probe signatures and actor classes
-- [ ] 5.2 Attack waves and maze depth flagging
-- [ ] 5.3 Allow and block lists
-- [ ] 5.4 Fingerprint breadth
+- [x] 5.1 Probe signatures and actor classes
+- [x] 5.2 Attack waves and maze depth flagging
+- [x] 5.3 Allow and block lists
+- [x] 5.4 Fingerprint breadth
 
 ## 6. Catalog
 
-- [ ] 6.1 Secret, configuration and version control decoys
-- [ ] 6.2 API, discovery, backup, source map and locked file decoys
-- [ ] 6.3 Foreign stack probes, internal APIs and fake errors
-- [ ] 6.4 Decoys for flagged clients, matching headers and jitter
+- [x] 6.1 Secret, configuration and version control decoys
+- [x] 6.2 API, discovery, backup, source map and locked file decoys
+- [x] 6.3 Foreign stack probes, internal APIs and fake errors
+- [x] 6.4 Decoys for flagged clients, matching headers and jitter
 
 ## 7. Maze
 
-- [ ] 7.1 Generated text and paged datasets
-- [ ] 7.2 Tarpit and redirects
-- [ ] 7.3 robots.txt and hidden links
+- [x] 7.1 Generated text and paged datasets
+- [x] 7.2 Tarpit and redirects
+- [x] 7.3 robots.txt and hidden links
 
 ## 8. Interactive traps
 
-- [ ] 8.1 Bounded field extraction, with fuzzing
-- [ ] 8.2 Fake authentication and multi step gate
-- [ ] 8.3 Fake GraphQL and MCP
-- [ ] 8.4 Fake cloud access
+- [x] 8.1 Bounded field extraction, with fuzzing
+- [x] 8.2 Fake authentication and multi step gate
+- [x] 8.3 Fake GraphQL and MCP
+- [x] 8.4 Fake cloud access
 
 ## 9. Response actions
 
-- [ ] 9.1 Decoy hosts
-- [ ] 9.2 Form proof, sequences and write shadowing
-- [ ] 9.4 Run the binary against a real upstream with each strategy on and off (verify skill)
+- [x] 9.1 Decoy hosts
+- [x] 9.2 Form proof, sequences and write shadowing
+- [x] 9.4 Run the binary against a real upstream with each strategy on and off (verify skill)
 
 ## 10. Hooks and play
 
-- [ ] 10.1 Public address, reserved prefix and the decoy wiring test
-- [ ] 10.2 Fake admin API, registry, git, AWS and cluster hook endpoints
-- [ ] 10.3 Injected confusion for flagged agents, false findings, and the bait text test
-- [ ] 10.3a Isolation of flagged agents
-- [ ] 10.4 Slowdown: retry hints, job polling, long listings, fake success
-- [ ] 10.5 Shadow upstream
+- [x] 10.1 Public address, reserved prefix and the decoy wiring test
+- [x] 10.2 Fake admin API, registry, git, AWS and cluster hook endpoints
+- [x] 10.3 Injected confusion for flagged agents, false findings, and the bait text test
+- [x] 10.3a Isolation of flagged agents
+- [x] 10.4 Slowdown: retry hints, job polling, long listings, fake success
+- [x] 10.5 Shadow upstream
 - [ ] 10.6 Point a real agent at a test deployment and record what it falls for (verify skill)
+
+## 11. Tarpits patterns
+
+- [x] 11.1 Staged 401 and 403 error-page lures that leak a generated trap path, with tests that the error alone does not flag or alert
+- [x] 11.2 Token canary: weak-key JWT, dull answer for replay and forgery, bounded verification, with tests
+- [x] 11.3 Endless backup folders with streamed listings, with tests
+- [x] 11.4 Obedience probe and stop page, with tests that nothing posted is logged or stored and no harmful instruction exists
+- [x] 11.5 Fake npm and PyPI registry with CI token lure, bounded stalled download that fails, and own-host package names, with tests
+- [x] 11.6 Azure and GCP cloud canaries, signed backup links and AWS canary tests
+- [x] 11.7 Inert decoy repository archive and `.git` directory with a 403 note, with tests that it carries no hook or expanding archive
+
+## 12. Dashboard
+
+- [x] 12.1 Bounded catch ring with seven day expiry, capacity eviction and tests
+- [x] 12.2 Dashboard listener, read only escaped HTML, security headers, non-private bind warning and tests
+- [x] 12.3 Run the binary against a real upstream with the new traps and the dashboard on and off (verify skill)

@@ -5,7 +5,8 @@ Autonomous agents now probe applications for secrets and weak routes. Blocking t
 ## What Changes
 
 - A Rust reverse proxy, `leshy`, configured only by `LESHY_*` environment variables.
-- Built-in traps: fake `.env`, git config, API description, database dump and an endless maze.
+- Built-in traps: fake `.env` and cloud credentials, git config and an inert decoy repository, API description, database dump, an endless maze with endless backup folders, staged 401 and 403 error pages that leak the next trap, a weak key token canary, a stop page for agents that obey notices, and a slow failing npm and PyPI registry.
+- A read-only catch dashboard on a separate listener, off by default, showing catches from the last 7 days.
 - Fake secrets watermarked with an HMAC, recognised when replayed, with no storage and no readable data inside.
 - Every strategy from the reference tools that fits one binary with no storage or third party, listed in `strategies.md`.
 - Response modes `report`, `decoy` and `block`.
@@ -30,6 +31,7 @@ Autonomous agents now probe applications for secrets and weak routes. Blocking t
 - `shadow-upstream`: sending flagged clients to a copy.
 - `detection-response`: client identity, flagging and modes.
 - `observability`: logs, metrics and health.
+- `dashboard`: bounded in-memory catch table served read-only on a separate listener.
 
 ### Modified Capabilities
 
@@ -37,8 +39,8 @@ None.
 
 ## Out of scope
 
-TLS termination, HTTP/2 and gRPC, upgrades other than WebSocket, inspecting bodies sent to the application, rule languages, LLM calls, shared state between instances, admin API, dashboard, webhooks.
+TLS termination, HTTP/2 and gRPC, upgrades other than WebSocket, inspecting bodies sent to the application, rule languages, LLM calls, shared state between instances, admin API, authenticated dashboard, charts or JavaScript, webhooks, and destructive payloads that fill the visitor's disk, inodes or memory, execute on the visitor's machine or call back from it. Tarpits.ai's tarbomb, file flood, memory bomb and executable hooks are deliberately not built.
 
 ## Impact
 
-New code only. Dependencies to be added as tasks need them: tokio, hyper, hyper-util, http, http-body-util, bytes, hmac, sha2, getrandom.
+New code only. No new dependency for the new traps or the dashboard. Dependencies to be added as tasks need them: tokio, hyper, hyper-util, http, http-body-util, bytes, hmac, sha2, getrandom.
