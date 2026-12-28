@@ -5,7 +5,7 @@ A deception reverse proxy in pure Rust. One binary, no database, no third party 
 ## Priorities, in order
 
 1. **It must not become the way in.** A security tool that adds an attack surface has failed.
-2. **It must not hurt real users.** No real route is shadowed by default, and no real user is blocked by a trick an outsider can play on them.
+2. **It must not hurt real users.** No real route is shadowed by default, no real user is blocked by a trick an outsider can play on them, and killing traps (memory bomb, tarbomb, file flood, hooks) answer only automated clients on unusual paths; a browser never receives one.
 3. **Small and fast.**
 4. Better traps.
 

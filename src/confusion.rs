@@ -20,6 +20,16 @@ pub fn note_for(key: &[u8], client: &str, path: &str, now_ms: u64) -> String {
     TEXTS.get(idx).unwrap_or(&TEXTS[0]).to_string()
 }
 
+pub fn is_textual(content_type: &str) -> bool {
+    let base = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    base.starts_with("text/") || base.contains("json") || base.contains("xml")
+}
+
 pub fn inject(content_type: &str, body: &str, note: &str) -> String {
     if content_type.starts_with("text/html") {
         let comment = format!("<!-- {note} -->");
@@ -75,7 +85,7 @@ pub fn all_texts_are_safe() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{TEXTS, all_texts_are_safe, inject, note_for};
+    use super::{TEXTS, all_texts_are_safe, inject, is_textual, note_for};
 
     const KEY: &[u8] = b"0123456789abcdef0123456789abcdef";
 
@@ -90,6 +100,14 @@ mod tests {
         let first = note_for(KEY, "203.0.113.7", "/x", 1);
         let second = note_for(KEY, "203.0.113.7", "/x", 2);
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn binary_bodies_are_not_textual() {
+        assert!(is_textual("text/html; charset=utf-8"));
+        assert!(is_textual("application/json"));
+        assert!(!is_textual("application/gzip"));
+        assert!(!is_textual("application/x-tar"));
     }
 
     #[test]
