@@ -32,7 +32,13 @@ impl CatchRing {
         }
     }
 
-    pub fn record(&mut self, now_ms: u64, catch: Catch) {
+    pub fn record(&mut self, now_ms: u64, mut catch: Catch) {
+        catch.client_ip = truncate(&catch.client_ip, MAX_FIELD_CHARS);
+        catch.event = truncate(&catch.event, MAX_FIELD_CHARS);
+        catch.trap = catch.trap.map(|trap| truncate(&trap, MAX_FIELD_CHARS));
+        catch.confidence = truncate(&catch.confidence, MAX_FIELD_CHARS);
+        catch.progress = truncate(&catch.progress, MAX_FIELD_CHARS);
+        catch.user_agent = truncate(&catch.user_agent, MAX_UA_CHARS);
         self.expire(now_ms);
         while self.entries.len() >= self.capacity {
             self.entries.pop_front();

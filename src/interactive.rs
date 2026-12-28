@@ -102,11 +102,12 @@ fn auth(
         return Reply::new(302, "text/plain", "").header("Location", &format!("{base}/login"));
     }
     if method == "GET" || method == "HEAD" {
+        let action = crate::dashboard::escape(path);
         return Reply::new(
             200,
             "text/html; charset=utf-8",
             format!(
-                "<!doctype html><html><head><title>Sign in</title></head><body><form method=\"post\" action=\"{path}\"><input name=\"username\"><input name=\"password\" type=\"password\"><input name=\"otp\" type=\"text\"><button>Continue</button></form></body></html>"
+                "<!doctype html><html><head><title>Sign in</title></head><body><form method=\"post\" action=\"{action}\"><input name=\"username\"><input name=\"password\" type=\"password\"><input name=\"otp\" type=\"text\"><button>Continue</button></form></body></html>"
             ),
         );
     }
@@ -356,7 +357,12 @@ fn registry(
             ),
         );
     }
-    let tarball = format!("{base}{path}/{name}-1.0.0.tgz");
+    let safe_path: String = path
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | '~'))
+        .take(128)
+        .collect();
+    let tarball = format!("{base}{safe_path}/{name}-1.0.0.tgz");
     Reply::new(
         200,
         "application/json",

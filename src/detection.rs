@@ -173,7 +173,9 @@ impl Detector {
         }
         let entry = self.waves.entry(client).or_default();
         entry.retain(|stamp| *stamp > cutoff);
-        entry.push(now_ms);
+        if entry.len() < self.wave_threshold {
+            entry.push(now_ms);
+        }
         entry.len() >= self.wave_threshold
     }
 
@@ -211,10 +213,11 @@ impl Detector {
         let entries = self.breadth.entry(fingerprint.to_owned()).or_default();
         entries.retain(|(_, stamp)| *stamp > cutoff);
         let new_client = !entries.iter().any(|(ip, _)| *ip == client);
-        if new_client {
+        if new_client && entries.len() < self.wave_threshold {
             entries.push((client, now_ms));
+            return entries.len() == self.wave_threshold;
         }
-        new_client && entries.len() == self.wave_threshold
+        false
     }
 
     pub fn tracked_clients(&self) -> usize {

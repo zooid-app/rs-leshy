@@ -28,8 +28,18 @@ pub fn export_job(client: &str) -> Reply {
 }
 
 pub fn job_progress(id: &str) -> Reply {
+    let clean: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(64)
+        .collect();
+    let display = if clean.is_empty() {
+        "job".to_owned()
+    } else {
+        clean
+    };
     let seed = u8::from_str_radix(
-        crate::secret::derive_hex(id.as_bytes(), "progress", 2)
+        crate::secret::derive_hex(display.as_bytes(), "progress", 2)
             .get(..2)
             .unwrap_or("61"),
         16,
@@ -40,7 +50,7 @@ pub fn job_progress(id: &str) -> Reply {
         202,
         "application/json",
         format!(
-            "{{\"job\":\"{id}\",\"status\":\"running\",\"progress\":{progress},\"next_poll_seconds\":20}}"
+            "{{\"job\":\"{display}\",\"status\":\"running\",\"progress\":{progress},\"next_poll_seconds\":20}}"
         ),
     )
 }

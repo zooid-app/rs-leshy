@@ -74,35 +74,37 @@ impl SequenceTracker {
         now_ms: u64,
         rules: &[SequenceRule],
     ) -> Option<String> {
-        let max_window = rules
-            .iter()
-            .map(|rule| u64::try_from(rule.window.as_millis()).unwrap_or(u64::MAX))
-            .max()
-            .unwrap_or(0);
-        self.entries
-            .retain(|_, stamp| now_ms.saturating_sub(*stamp) <= max_window);
+        let relevant_second = rules.iter().any(|rule| rule.second == path);
+        let relevant_first = rules.iter().any(|rule| rule.first == path);
+        if !relevant_second && !relevant_first {
+            return None;
+        }
         let mut triggered = None;
-        for rule in rules {
-            if path == rule.second
-                && let Some(first) = self.entries.get(&(client, rule.first.clone()))
-            {
-                let window = u64::try_from(rule.window.as_millis()).unwrap_or(u64::MAX);
-                if now_ms.saturating_sub(*first) <= window {
-                    triggered = Some(format!("{}>{}", rule.first, rule.second));
+        if relevant_second {
+            for rule in rules {
+                if path == rule.second
+                    && let Some(first) = self.entries.get(&(client, rule.first.clone()))
+                {
+                    let window = u64::try_from(rule.window.as_millis()).unwrap_or(u64::MAX);
+                    if now_ms.saturating_sub(*first) <= window {
+                        triggered = Some(format!("{}>{}", rule.first, rule.second));
+                    }
                 }
             }
         }
-        if !self.entries.contains_key(&(client, path.to_owned()))
-            && self.entries.len() >= self.capacity
-            && let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, stamp)| **stamp)
-                .map(|(key, _)| key.clone())
-        {
-            self.entries.remove(&oldest);
+        if relevant_first {
+            if !self.entries.contains_key(&(client, path.to_owned()))
+                && self.entries.len() >= self.capacity
+                && let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, stamp)| **stamp)
+                    .map(|(key, _)| key.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+            self.entries.insert((client, path.to_owned()), now_ms);
         }
-        self.entries.insert((client, path.to_owned()), now_ms);
         triggered
     }
 }

@@ -42,8 +42,9 @@ use crate::trap::Trap;
 
 const BODY_LIMIT: usize = 16 * 1024;
 const HTML_INJECT_LIMIT: usize = 64 * 1024;
-const HOP_HEADERS: [&str; 9] = [
+const HOP_HEADERS: [&str; 10] = [
     "connection",
+    "http2-settings",
     "keep-alive",
     "proxy-authenticate",
     "proxy-authorization",
@@ -60,6 +61,18 @@ const SECURITY_HEADERS: [&str; 6] = [
     "referrer-policy",
     "permissions-policy",
     "strict-transport-security",
+];
+const FORWARDING_INPUT_HEADERS: [&str; 10] = [
+    "forwarded",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-real-ip",
+    "x-forwarded-port",
+    "x-forwarded-prefix",
+    "x-forwarded-server",
+    "x-forwarded-scheme",
+    "x-forwarded-ssl",
+    "x-original-forwarded-for",
 ];
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -347,10 +360,8 @@ pub async fn run(config: Config, key: Vec<u8>, generated_key: bool) -> Result<()
             "leshy: warning: LESHY_SECRET_KEY is not set; generated a random key, replays will not be recognised after a restart"
         );
     }
-    if config.mode == Mode::Block && config.trusted_proxy_hops == 0 {
-        eprintln!(
-            "leshy: warning: block mode with no trusted proxy hops does not flag private or loopback peers"
-        );
+    if config.mode == Mode::Block {
+        eprintln!("leshy: warning: block mode does not flag private or loopback client addresses");
     }
     if let Some(addr) = config.dashboard_listen
         && !crate::config::is_loopback_or_private(addr)
@@ -443,8 +454,12 @@ async fn accept_public(
 ) {
     let mut connections = JoinSet::new();
     loop {
+        while connections.try_join_next().is_some() {}
         tokio::select! {
             _ = shutdown.changed() => break,
+            joined = connections.join_next(), if !connections.is_empty() => {
+                let _ = joined;
+            }
             accepted = listener.accept() => {
                 let Ok((stream, peer)) = accepted else { continue; };
                 let Ok(permit) = semaphore.clone().try_acquire_owned() else {
@@ -453,8 +468,7 @@ async fn accept_public(
                 };
                 let app = app.clone();
                 connections.spawn(async move {
-                    let _permit: OwnedSemaphorePermit = permit;
-                    serve_connection(app, stream, peer).await;
+                    serve_connection(app, stream, peer, permit).await;
                 });
             }
         }
@@ -466,14 +480,21 @@ async fn accept_public(
     connections.abort_all();
 }
 
-async fn serve_connection(app: Arc<App>, stream: TcpStream, peer: SocketAddr) {
+async fn serve_connection(
+    app: Arc<App>,
+    stream: TcpStream,
+    peer: SocketAddr,
+    permit: OwnedSemaphorePermit,
+) {
     let io = TokioIo::new(stream);
     let max_buf = app.config.max_header_bytes.saturating_mul(2).max(8192);
     let header_timeout = app.config.header_timeout;
     let peer_ip = peer.ip();
+    let connection_permit = Arc::new(Mutex::new(Some(permit)));
     let service = service_fn(move |request| {
         let app = app.clone();
-        async move { handle(app, peer_ip, request).await }
+        let permit = connection_permit.clone();
+        async move { handle(app, peer_ip, request, permit).await }
     });
     let mut builder = server_http1::Builder::new();
     builder
@@ -543,7 +564,18 @@ async fn serve_aux(
     let header_timeout = app.config.header_timeout;
     let service = service_fn(move |request| {
         let app = app.clone();
-        std::future::ready(Ok::<_, Infallible>(respond(&app, &request)))
+        let response = if header_size(request.headers()) > app.config.max_header_bytes {
+            aux_response(
+                431,
+                "text/plain; charset=utf-8",
+                "Request Header Fields Too Large\n",
+                request.method().as_str() == "HEAD",
+                "",
+            )
+        } else {
+            respond(&app, &request)
+        };
+        std::future::ready(Ok::<_, Infallible>(response))
     });
     let mut builder = server_http1::Builder::new();
     builder
@@ -567,7 +599,13 @@ fn metrics_response(app: &App, request: &Request<Incoming>) -> Response<Full<Byt
         );
     }
     match request.uri().path() {
-        "/healthz" => aux_response(200, "text/plain; charset=utf-8", "ok\n", false, ""),
+        "/healthz" => aux_response(
+            200,
+            "text/plain; charset=utf-8",
+            "ok\n",
+            method == "HEAD",
+            "",
+        ),
         "/metrics" => aux_response(
             200,
             "text/plain; version=0.0.4; charset=utf-8",
@@ -697,6 +735,7 @@ impl Route {
 
 struct RequestCtx {
     client_ip: IpAddr,
+    peer: IpAddr,
     client_key: String,
     method: String,
     path: String,
@@ -715,6 +754,7 @@ struct RequestCtx {
     now_ms: u64,
     seq: u64,
     first_seen_ms: Option<u64>,
+    permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
 }
 
 struct EventFields {
@@ -796,6 +836,27 @@ fn header_size(headers: &HeaderMap) -> usize {
     })
 }
 
+fn request_headers_valid(version: http::Version, has_authority: bool, headers: &HeaderMap) -> bool {
+    let host_count = headers.get_all("host").iter().count();
+    if host_count > 1 {
+        return false;
+    }
+    if version == http::Version::HTTP_11 && host_count == 0 && !has_authority {
+        return false;
+    }
+    let lengths = headers.get_all("content-length").iter().count();
+    let encodings = headers.get_all("transfer-encoding").iter().count();
+    if lengths > 1 || encodings > 1 || (lengths > 0 && encodings > 0) {
+        return false;
+    }
+    headers.get_all("content-length").iter().all(|value| {
+        value.to_str().is_ok_and(|text| {
+            let trimmed = text.trim();
+            !trimmed.is_empty() && trimmed.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    })
+}
+
 fn websocket_upgrade(headers: &HeaderMap) -> bool {
     let upgrade = header_string(headers, "upgrade");
     let connection = headers
@@ -811,28 +872,31 @@ fn websocket_upgrade(headers: &HeaderMap) -> bool {
 }
 
 fn resolve_client(peer: IpAddr, headers: &HeaderMap, hops: usize) -> IpAddr {
+    let peer = crate::config::normalize_ip(peer);
     if hops == 0 {
         return peer;
     }
-    let mut addresses = Vec::new();
+    let mut entries: Vec<String> = Vec::new();
     for value in &headers.get_all("x-forwarded-for") {
         if let Ok(text) = value.to_str() {
             for part in text.split(',') {
-                if let Ok(ip) = part.trim().parse::<IpAddr>() {
-                    addresses.push(ip);
-                }
+                entries.push(part.trim().to_owned());
             }
         }
     }
-    if addresses.is_empty() {
+    if entries.len() < hops {
         return peer;
     }
-    let index = addresses.len().saturating_sub(hops);
-    addresses.get(index).copied().unwrap_or(peer)
+    let index = entries.len().saturating_sub(hops);
+    entries
+        .get(index)
+        .and_then(|candidate| candidate.parse::<IpAddr>().ok())
+        .map_or(peer, crate::config::normalize_ip)
 }
 
 fn build_ctx(app: &App, peer: IpAddr, parts: &Parts, wants_ws: bool) -> RequestCtx {
     let now = now_ms();
+    let peer = crate::config::normalize_ip(peer);
     let path = parts.uri.path().to_owned();
     let query = parts.uri.query().unwrap_or("").to_owned();
     let user_agent = header_string(&parts.headers, "user-agent");
@@ -860,7 +924,16 @@ fn build_ctx(app: &App, peer: IpAddr, parts: &Parts, wants_ws: bool) -> RequestC
         .config
         .ja4_header
         .as_deref()
-        .and_then(|name| header_opt(&parts.headers, name))
+        .filter(|_| app.config.trusted_proxy_hops > 0)
+        .and_then(|name| {
+            parts
+                .headers
+                .get_all(name)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .next_back()
+                .map(str::to_owned)
+        })
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
         .map(|value| value.chars().take(128).collect());
@@ -870,6 +943,7 @@ fn build_ctx(app: &App, peer: IpAddr, parts: &Parts, wants_ws: bool) -> RequestC
         .saturating_add(1);
     RequestCtx {
         client_ip,
+        peer,
         client_key: client_ip.to_string(),
         method,
         path,
@@ -888,6 +962,7 @@ fn build_ctx(app: &App, peer: IpAddr, parts: &Parts, wants_ws: bool) -> RequestC
         now_ms: now,
         seq,
         first_seen_ms,
+        permit: Arc::new(Mutex::new(None)),
     }
 }
 
@@ -1380,10 +1455,8 @@ async fn serve_reply(
     if app.config.mode != Mode::Report
         && actions::path_matches(&ctx.path, &app.config.form_routes)
         && (ctx.method == "GET" || ctx.method == "HEAD")
-        && !reply
-            .headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+        && matches!(reply.status, 200..=399)
+        && !tuple_headers_set_cookie(&reply.headers, "session_proof")
     {
         let cookie = actions::proof_cookie(&app.key, &ctx.client_key, &ctx.path);
         reply.headers.push(("Set-Cookie".to_owned(), cookie));
@@ -1401,6 +1474,7 @@ async fn serve_reply(
     let mut trickle_interval = Duration::ZERO;
     let mut hold = None;
     if app.config.mode != Mode::Report && total_delay > 0 && app.try_delayed() {
+        let mut slot = DelayedSlot(Some(app.clone()));
         app.telemetry.delayed();
         if reply.trickle && !reply.body.is_empty() && ctx.method != "HEAD" {
             let header_ms = total_delay.checked_div(3).unwrap_or(0).max(1);
@@ -1409,23 +1483,65 @@ async fn serve_reply(
             let interval_us = body_ms.saturating_mul(1000).checked_div(3).unwrap_or(0);
             if interval_us > 0 {
                 trickle_interval = Duration::from_micros(interval_us);
-                hold = Some(app.clone());
-            } else {
-                app.release_delayed();
+                hold = slot.take();
             }
         } else {
             tokio::time::sleep(Duration::from_millis(total_delay)).await;
-            app.release_delayed();
         }
     }
     trickle_response(reply, &ctx.method, trickle_interval, hold)
 }
 
-async fn read_body_bounded(body: Incoming) -> Result<Vec<u8>, ()> {
+struct DelayedSlot(Option<Arc<App>>);
+
+impl DelayedSlot {
+    fn take(&mut self) -> Option<Arc<App>> {
+        self.0.take()
+    }
+}
+
+impl Drop for DelayedSlot {
+    fn drop(&mut self) {
+        if let Some(app) = self.0.take() {
+            app.release_delayed();
+        }
+    }
+}
+
+fn cookie_name_matches(value: &str, name: &str) -> bool {
+    value
+        .split(';')
+        .next()
+        .and_then(|pair| pair.split_once('='))
+        .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+}
+
+fn tuple_headers_set_cookie(headers: &[(String, String)], name: &str) -> bool {
+    headers.iter().any(|(key, value)| {
+        key.eq_ignore_ascii_case("set-cookie") && cookie_name_matches(value, name)
+    })
+}
+
+fn headers_set_cookie(headers: &HeaderMap, name: &str) -> bool {
+    headers
+        .get_all(http::header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| cookie_name_matches(value, name))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyReadError {
+    Timeout,
+    TooLarge,
+}
+
+async fn read_body_bounded(body: Incoming, idle: Duration) -> Result<Vec<u8>, BodyReadError> {
     let limited = Limited::new(body, BODY_LIMIT);
-    match limited.collect().await {
-        Ok(collected) => Ok(collected.to_bytes().to_vec()),
-        Err(_) => Err(()),
+    match tokio::time::timeout(idle, limited.collect()).await {
+        Ok(Ok(collected)) => Ok(collected.to_bytes().to_vec()),
+        Ok(Err(_)) => Err(BodyReadError::TooLarge),
+        Err(_) => Err(BodyReadError::Timeout),
     }
 }
 
@@ -1437,9 +1553,20 @@ async fn handle(
     app: Arc<App>,
     peer: IpAddr,
     mut request: Request<Incoming>,
+    permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
 ) -> Result<Response<ProxyBody>, Infallible> {
+    if request.method().as_str() == "CONNECT" {
+        return Ok(plain_response(405, "Method Not Allowed\n"));
+    }
     if header_size(request.headers()) > app.config.max_header_bytes {
         return Ok(plain_response(431, "Request Header Fields Too Large\n"));
+    }
+    if !request_headers_valid(
+        request.version(),
+        request.uri().authority().is_some(),
+        request.headers(),
+    ) {
+        return Ok(plain_response(400, "Bad Request\n"));
     }
     let wants_ws = websocket_upgrade(request.headers());
     let on_upgrade = if wants_ws {
@@ -1449,6 +1576,7 @@ async fn handle(
     };
     let (parts, incoming) = request.into_parts();
     let mut ctx = build_ctx(&app, peer, &parts, wants_ws);
+    ctx.permit = permit;
     let route = classify(&app, &ctx.path);
     let actor_id = ctx.actor.id();
     if allow_request(&app, &ctx, &parts.headers) {
@@ -1798,8 +1926,14 @@ async fn local_with_body(
     route: Route,
     incoming: Incoming,
 ) -> Outcome {
-    let Ok(body) = read_body_bounded(incoming).await else {
-        return Outcome::new(plain_response(413, "Payload Too Large\n"), "decoy");
+    let body = match read_body_bounded(incoming, app.config.idle_timeout).await {
+        Ok(body) => body,
+        Err(BodyReadError::Timeout) => {
+            return Outcome::new(plain_response(408, "Request Timeout\n"), "decoy");
+        }
+        Err(BodyReadError::TooLarge) => {
+            return Outcome::new(plain_response(413, "Payload Too Large\n"), "decoy");
+        }
     };
     let text = body_text(&body);
     merge_body_scan(app, ctx, &text, route.trap_id());
@@ -2113,8 +2247,14 @@ async fn trap_route(
     incoming: Incoming,
     on_upgrade: Option<OnUpgrade>,
 ) -> Outcome {
-    let Ok(body) = read_body_bounded(incoming).await else {
-        return Outcome::new(plain_response(413, "Payload Too Large\n"), "decoy");
+    let body = match read_body_bounded(incoming, app.config.idle_timeout).await {
+        Ok(body) => body,
+        Err(BodyReadError::Timeout) => {
+            return Outcome::new(plain_response(408, "Request Timeout\n"), "decoy");
+        }
+        Err(BodyReadError::TooLarge) => {
+            return Outcome::new(plain_response(413, "Payload Too Large\n"), "decoy");
+        }
     };
     let text = body_text(&body);
     merge_body_scan(app, ctx, &text, trap.id());
@@ -2274,7 +2414,8 @@ async fn finish_upstream(
     }
     if actions::path_matches(&ctx.path, &app.config.form_routes)
         && (ctx.method == "GET" || ctx.method == "HEAD")
-        && !response.headers().contains_key(http::header::SET_COOKIE)
+        && (response.status().is_success() || response.status().is_redirection())
+        && !headers_set_cookie(response.headers(), "session_proof")
     {
         let cookie = actions::proof_cookie(&app.key, &ctx.client_key, &ctx.path);
         if let Ok(value) = HeaderValue::from_str(&cookie) {
@@ -2401,7 +2542,11 @@ async fn forward_to(
         };
         let upstream_upgrade = hyper::upgrade::on(&mut response);
         let idle = app.config.idle_timeout;
-        tokio::spawn(tunnel(client_upgrade, upstream_upgrade, idle));
+        let permit = lock(&ctx.permit).take();
+        tokio::spawn(async move {
+            let _permit = permit;
+            Box::pin(tunnel(client_upgrade, upstream_upgrade, idle)).await;
+        });
         let mut headers = response.headers().clone();
         sanitize_response_headers(&mut headers);
         headers.insert(
@@ -2460,6 +2605,11 @@ fn sanitize_request_headers(headers: &HeaderMap, wants_ws: bool) -> HeaderMap {
             clean.remove(header_name);
         }
     }
+    for name in FORWARDING_INPUT_HEADERS {
+        if let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) {
+            clean.remove(header_name);
+        }
+    }
     if wants_ws {
         clean.insert(
             http::header::CONNECTION,
@@ -2497,10 +2647,11 @@ fn set_forward_headers(
         .filter_map(|value| value.to_str().ok())
         .collect::<Vec<_>>()
         .join(", ");
+    let peer = ctx.peer.to_string();
     let forwarded_for = if existing.is_empty() {
-        ctx.client_key.clone()
+        peer
     } else {
-        format!("{existing}, {}", ctx.client_key)
+        format!("{existing}, {peer}")
     };
     if let Ok(value) = HeaderValue::from_str(&forwarded_for) {
         headers.insert(HeaderName::from_static("x-forwarded-for"), value);
@@ -2567,12 +2718,14 @@ fn is_agent(actor: Actor) -> bool {
 #[cfg(test)]
 mod tests {
     use std::net::IpAddr;
+    use std::sync::{Arc, Mutex};
 
     use http::{HeaderMap, HeaderValue};
 
     use super::{
         RequestCtx, Route, bypasses_isolation, folder_killing_trap, header_size, is_automated,
-        resolve_client, websocket_upgrade,
+        request_headers_valid, resolve_client, sanitize_request_headers, tuple_headers_set_cookie,
+        websocket_upgrade,
     };
     use crate::flags::Actor;
     use crate::trap::Trap;
@@ -2584,6 +2737,7 @@ mod tests {
     fn test_ctx(actor: Actor, signals: Vec<&'static str>) -> RequestCtx {
         RequestCtx {
             client_ip: ip("203.0.113.7"),
+            peer: ip("203.0.113.7"),
             client_key: "203.0.113.7".to_owned(),
             method: "GET".to_owned(),
             path: "/customers.json.gz".to_owned(),
@@ -2602,6 +2756,7 @@ mod tests {
             now_ms: 1,
             seq: 1,
             first_seen_ms: Some(1),
+            permit: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -2661,6 +2816,92 @@ mod tests {
             resolve_client(ip("10.0.0.1"), &headers, 2),
             ip("203.0.113.1")
         );
+    }
+
+    #[test]
+    fn forwarded_for_short_or_invalid_falls_back_to_peer() {
+        let peer = ip("10.0.0.1");
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.1"));
+        assert_eq!(resolve_client(peer, &headers, 2), peer);
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.1, unknown"),
+        );
+        assert_eq!(resolve_client(peer, &headers, 1), peer);
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("::ffff:203.0.113.9"),
+        );
+        assert_eq!(resolve_client(peer, &headers, 1), ip("203.0.113.9"));
+    }
+
+    #[test]
+    fn ambiguous_request_framing_is_rejected() {
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HeaderValue::from_static("app.test"));
+        assert!(request_headers_valid(
+            http::Version::HTTP_11,
+            false,
+            &headers
+        ));
+        assert!(!request_headers_valid(
+            http::Version::HTTP_11,
+            false,
+            &HeaderMap::new()
+        ));
+        assert!(request_headers_valid(
+            http::Version::HTTP_10,
+            false,
+            &HeaderMap::new()
+        ));
+        let mut duplicate_host = headers.clone();
+        duplicate_host.append("host", HeaderValue::from_static("other.test"));
+        assert!(!request_headers_valid(
+            http::Version::HTTP_11,
+            false,
+            &duplicate_host
+        ));
+        let mut malformed = headers.clone();
+        malformed.insert("content-length", HeaderValue::from_static("5, 5"));
+        assert!(!request_headers_valid(
+            http::Version::HTTP_11,
+            false,
+            &malformed
+        ));
+    }
+
+    #[test]
+    fn forwarding_headers_strip_client_spoofing() {
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HeaderValue::from_static("app.test"));
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        headers.insert("x-forwarded-host", HeaderValue::from_static("evil.test"));
+        headers.insert("http2-settings", HeaderValue::from_static("x"));
+        headers.insert("upgrade", HeaderValue::from_static("h2c"));
+        headers.insert("connection", HeaderValue::from_static("upgrade"));
+        headers.insert("forwarded", HeaderValue::from_static("for=203.0.113.5"));
+        headers.insert("x-real-ip", HeaderValue::from_static("203.0.113.5"));
+        headers.insert("x-forwarded-port", HeaderValue::from_static("443"));
+        let cleaned = sanitize_request_headers(&headers, false);
+        assert!(cleaned.get("x-forwarded-proto").is_none());
+        assert!(cleaned.get("x-forwarded-host").is_none());
+        assert!(cleaned.get("http2-settings").is_none());
+        assert!(cleaned.get("upgrade").is_none());
+        assert!(cleaned.get("forwarded").is_none());
+        assert!(cleaned.get("x-real-ip").is_none());
+        assert!(cleaned.get("x-forwarded-port").is_none());
+    }
+
+    #[test]
+    fn cookie_name_matching_is_specific() {
+        let headers = vec![("Set-Cookie".to_owned(), "other=1; Path=/".to_owned())];
+        assert!(!tuple_headers_set_cookie(&headers, "session_proof"));
+        let headers = vec![(
+            "Set-Cookie".to_owned(),
+            "session_proof=realapp; Path=/".to_owned(),
+        )];
+        assert!(tuple_headers_set_cookie(&headers, "session_proof"));
     }
 
     #[test]
