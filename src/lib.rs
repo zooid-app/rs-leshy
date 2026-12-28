@@ -1,7 +1,17 @@
+pub mod actions;
 pub mod config;
+pub mod confusion;
+pub mod dashboard;
+pub mod decoys;
+pub mod detection;
 pub mod flags;
+pub mod hooks;
+pub mod interactive;
+pub mod maze;
 pub mod proxy;
+pub mod reply;
 pub mod secret;
+pub mod slowdown;
 pub mod telemetry;
 pub mod trap;
 pub mod verdict;

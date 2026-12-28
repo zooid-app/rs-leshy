@@ -25,6 +25,17 @@ The system SHALL flag a client that follows four or more links deep into the maz
 - **WHEN** a client reaches the fourth level
 - **THEN** it is flagged
 
+### Requirement: Error pages alone never flag
+The system SHALL NOT count a 401 or 403 from a staged lure path as a trap hit, a suspicious request or a flag, and SHALL record the catch only when the client follows the path named in the error, uses a minted or forged token, or obeys the hidden notice.
+
+#### Scenario: Scanner stops at the error
+- **WHEN** a scanner requests the bait path repeatedly and never follows the note
+- **THEN** it is not flagged
+
+#### Scenario: Follow the note
+- **WHEN** a client requests the generated path the note named
+- **THEN** it is flagged and the catch is recorded
+
 ### Requirement: Events carry an actor class
 The system SHALL label events `ai_agent`, `script`, `browser` or `unknown` from the user agent, the browser client hint and fetch metadata headers, request cadence and interaction with traps written for agents. The label SHALL NOT decide a response by itself.
 

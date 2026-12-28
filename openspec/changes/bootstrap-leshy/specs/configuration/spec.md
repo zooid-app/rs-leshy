@@ -42,6 +42,13 @@ The system SHALL read `LESHY_SHADOW_WRITES`, `LESHY_PROTECTED_WRITES`, `LESHY_FO
 - **WHEN** only the upstream is set
 - **THEN** there is no write shadowing or shadow upstream
 
+### Requirement: Dashboard settings
+The system SHALL read `LESHY_DASHBOARD_LISTEN`, `LESHY_DASHBOARD_RETENTION_DAYS` and `LESHY_DASHBOARD_CAPACITY` from the environment, defaulting retention to 7 days and capacity to 1000.
+
+#### Scenario: Dashboard on a port
+- **WHEN** `LESHY_DASHBOARD_LISTEN=127.0.0.1:9090`
+- **THEN** the dashboard is served there and nowhere on the public port
+
 ### Requirement: Report mode changes nothing
 The system SHALL NOT alter, delay, block or answer in place of the upstream any request in `report` mode, whatever else is configured.
 
