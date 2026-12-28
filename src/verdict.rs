@@ -1,6 +1,6 @@
 //! spec: openspec/changes/bootstrap-leshy/specs/detection-response/spec.md
 
-use crate::config::{DecoyWhen, Mode};
+use crate::config::Mode;
 use crate::trap::Trap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,43 +33,40 @@ pub enum UpstreamState {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct VerdictInput<'a> {
+pub struct VerdictInput {
     pub mode: Mode,
-    pub decoy_when: DecoyWhen,
     pub trap: Option<Trap>,
-    pub disabled: &'a [Trap],
     pub client: ClientState,
     pub has_shadow: bool,
     pub route: RouteKind,
     pub upstream: UpstreamState,
 }
 
-pub fn decide(input: VerdictInput<'_>) -> Verdict {
+pub fn decide(input: VerdictInput) -> Verdict {
     if input.mode == Mode::Report {
         return Verdict::Forward;
     }
     if input.mode == Mode::Block && input.client != ClientState::Clean {
         return Verdict::Block;
     }
-    let enabled_trap = input.trap.filter(|trap| !input.disabled.contains(trap));
     if input.route == RouteKind::DecoyHost {
-        return Verdict::Decoy(enabled_trap.unwrap_or(Trap::Maze));
+        return Verdict::Decoy(input.trap.unwrap_or(Trap::Maze));
     }
     if input.client == ClientState::Isolated {
         if input.has_shadow {
             return Verdict::Shadow;
         }
-        return Verdict::Decoy(enabled_trap.unwrap_or(Trap::Maze));
+        return Verdict::Decoy(input.trap.unwrap_or(Trap::Maze));
     }
     if input.client == ClientState::Flagged && input.has_shadow {
         return Verdict::Shadow;
     }
-    if let Some(trap) = enabled_trap {
+    if let Some(trap) = input.trap {
         if input.route == RouteKind::Reserved {
             return Verdict::Hook(trap);
         }
         let not_found = input.upstream == UpstreamState::NotFound;
-        if input.decoy_when == DecoyWhen::Always || (not_found && trap.is_catch()) {
+        if not_found && trap.is_catch() {
             return Verdict::Decoy(trap);
         }
         if not_found && trap == Trap::ErrorLure {
@@ -82,15 +79,13 @@ pub fn decide(input: VerdictInput<'_>) -> Verdict {
 #[cfg(test)]
 mod tests {
     use super::{ClientState, RouteKind, UpstreamState, Verdict, VerdictInput, decide};
-    use crate::config::{DecoyWhen, Mode};
+    use crate::config::Mode;
     use crate::trap::Trap;
 
-    fn input(mode: Mode) -> VerdictInput<'static> {
+    fn input(mode: Mode) -> VerdictInput {
         VerdictInput {
             mode,
-            decoy_when: DecoyWhen::NotFound,
             trap: None,
-            disabled: &[],
             client: ClientState::Clean,
             has_shadow: false,
             route: RouteKind::Ordinary,
@@ -113,23 +108,6 @@ mod tests {
         assert_eq!(decide(case), Verdict::Forward);
         case.upstream = UpstreamState::NotFound;
         assert_eq!(decide(case), Verdict::Decoy(Trap::DotEnv));
-    }
-
-    #[test]
-    fn always_serves_without_a_404() {
-        let mut case = input(Mode::Decoy);
-        case.decoy_when = DecoyWhen::Always;
-        case.trap = Some(Trap::OpenApi);
-        assert_eq!(decide(case), Verdict::Decoy(Trap::OpenApi));
-    }
-
-    #[test]
-    fn disabled_trap_is_forwarded() {
-        let mut case = input(Mode::Decoy);
-        case.decoy_when = DecoyWhen::Always;
-        case.trap = Some(Trap::DotEnv);
-        case.disabled = &[Trap::DotEnv];
-        assert_eq!(decide(case), Verdict::Forward);
     }
 
     #[test]

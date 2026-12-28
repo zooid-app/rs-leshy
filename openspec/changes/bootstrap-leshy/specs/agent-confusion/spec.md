@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Flagged agents get nonsense
-The system SHALL, once a client is flagged and labelled `ai_agent` or `script`, mix injected instructions into what it serves that client, in `decoy` and `block` mode, unless `LESHY_DISRUPTION=false`.
+The system SHALL, once a client is flagged and labelled `ai_agent` or `script`, mix injected instructions into what it serves that client, in `decoy` and `block` mode. The confusion SHALL NOT be switchable off.
 
 #### Scenario: Flagged agent
 - **WHEN** a flagged agent receives a decoy or maze page
@@ -19,11 +19,15 @@ The system SHALL pick from a built-in set of contradicting, distracting and dera
 - **THEN** it receives different instructions that do not agree
 
 ### Requirement: Real pages are only touched on request
-The system SHALL inject into upstream HTML only when `LESHY_INJECT_LINKS=true`, under the same limits as hidden links.
+The system SHALL inject into upstream HTML of suspected or flagged clients, under the same limits as hidden links.
 
-#### Scenario: Default
-- **WHEN** a flagged client loads a real page
+#### Scenario: Unflagged client
+- **WHEN** an ordinary unflagged client loads a real page
 - **THEN** the body is the upstream's
+
+#### Scenario: Suspected client
+- **WHEN** a suspected client loads a real HTML page
+- **THEN** it gains the hidden maze links
 
 ### Requirement: Nothing is collected
 The system SHALL NOT ask a client for its instructions, model, task or any other information about itself, and SHALL NOT record free text a client writes.

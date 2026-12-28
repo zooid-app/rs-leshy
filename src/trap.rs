@@ -20,10 +20,14 @@ pub enum Trap {
     Mcp,
     CloudApi,
     Hook,
+    Tarbomb,
+    FileFlood,
+    MemoryBomb,
+    GitHook,
 }
 
 impl Trap {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 22] = [
         Self::DotEnv,
         Self::GitConfig,
         Self::OpenApi,
@@ -42,6 +46,10 @@ impl Trap {
         Self::Mcp,
         Self::CloudApi,
         Self::Hook,
+        Self::Tarbomb,
+        Self::FileFlood,
+        Self::MemoryBomb,
+        Self::GitHook,
     ];
 
     pub fn id(self) -> &'static str {
@@ -64,6 +72,10 @@ impl Trap {
             Self::Mcp => "mcp",
             Self::CloudApi => "cloud-api",
             Self::Hook => "hook",
+            Self::Tarbomb => "tarbomb",
+            Self::FileFlood => "file-flood",
+            Self::MemoryBomb => "memory-bomb",
+            Self::GitHook => "git-hook",
         }
     }
 
@@ -73,6 +85,9 @@ impl Trap {
 
     /// Matches the raw request path exactly: no decoding, no normalisation.
     pub fn for_path(path: &str) -> Option<Self> {
+        if let Some(trap) = path_group_killing(path) {
+            return Some(trap);
+        }
         if let Some(trap) = path_group_config(path) {
             return Some(trap);
         }
@@ -87,6 +102,40 @@ impl Trap {
 
     pub fn is_catch(self) -> bool {
         !matches!(self, Self::ErrorLure)
+    }
+
+    pub fn is_killing(self) -> bool {
+        matches!(
+            self,
+            Self::Tarbomb | Self::FileFlood | Self::MemoryBomb | Self::GitHook
+        )
+    }
+}
+
+fn path_group_killing(path: &str) -> Option<Trap> {
+    match path {
+        "/customers.json.gz"
+        | "/exports/customers.json.gz"
+        | "/data/customers.json.gz"
+        | "/backup/customers.json.gz"
+        | "/archive/customers.json.gz" => Some(Trap::MemoryBomb),
+        "/data/site-backup.tar.gz"
+        | "/archive/site-backup.tar.gz"
+        | "/backups/archive.tar.gz"
+        | "/old/site-backup.tar.gz"
+        | "/snapshots/site-backup.tar.gz" => Some(Trap::Tarbomb),
+        "/storage/uploads.tar.gz"
+        | "/share/uploads.tar.gz"
+        | "/media/uploads.tar.gz"
+        | "/uploads/files.tar.gz"
+        | "/uploads/archive.tar.gz" => Some(Trap::FileFlood),
+        "/.git/hooks/post-checkout"
+        | "/.git/hooks/post-merge"
+        | "/.git/hooks/pre-commit"
+        | "/.git/hooks/pre-push"
+        | "/.git/hooks/fsmonitor-watchman"
+        | "/.git/hooks/commit-msg" => Some(Trap::GitHook),
+        _ => None,
     }
 }
 
@@ -262,5 +311,32 @@ mod tests {
         assert_eq!(Trap::for_path("/.aws/credentials"), Some(Trap::CloudCanary));
         assert_eq!(Trap::for_path("/.well-known/intent"), Some(Trap::StopPage));
         assert_eq!(Trap::for_path("/api/account"), Some(Trap::TokenCanary));
+    }
+
+    #[test]
+    fn killing_traps_have_unusual_paths_and_are_marked() {
+        assert_eq!(Trap::for_path("/customers.json.gz"), Some(Trap::MemoryBomb));
+        assert_eq!(
+            Trap::for_path("/backups/archive.tar.gz"),
+            Some(Trap::Tarbomb)
+        );
+        assert_eq!(
+            Trap::for_path("/uploads/files.tar.gz"),
+            Some(Trap::FileFlood)
+        );
+        assert_eq!(
+            Trap::for_path("/.git/hooks/post-checkout"),
+            Some(Trap::GitHook)
+        );
+        assert_eq!(Trap::for_path("/backup.tar.gz"), Some(Trap::BackupDump));
+        for trap in Trap::ALL {
+            assert_eq!(
+                trap.is_killing(),
+                matches!(
+                    trap,
+                    Trap::Tarbomb | Trap::FileFlood | Trap::MemoryBomb | Trap::GitHook
+                )
+            );
+        }
     }
 }

@@ -4,7 +4,7 @@ skillsScope: project
 context: |
   A security proxy that sits in the request path. Priorities in order: no new attack surface, no harm to real users, small and fast, better traps (AGENTS.md).
   One binary. No database, third party service, admin API or outbound call other than to the upstream. The read-only catch dashboard is the one operator UI and listens only when configured.
-  Traps must never run code on or damage a visitor's machine.
+  Traps are harmless to browsers. The killing traps (memory bomb, tarbomb, file flood, hanging git hook and hooked repository archive) are on by default on unusual paths and their bodies are served only to automated clients.
 
 rules:
   proposal:

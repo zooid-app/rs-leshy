@@ -29,18 +29,25 @@ The system SHALL read `LESHY_WAVE_THRESHOLD`, `LESHY_WAVE_WINDOW_SECS`, `LESHY_A
 - **THEN** that threshold is used
 
 ### Requirement: Deception settings
-The system SHALL read `LESHY_TARPIT_MS`, `LESHY_INJECT_LINKS`, `LESHY_DECOY_HOSTS`, `LESHY_DISRUPTION`, `LESHY_ISOLATE`, `LESHY_PUBLIC_URL`, `LESHY_PREFIX` from the environment.
+The system SHALL read `LESHY_TARPIT_MS`, `LESHY_DECOY_HOSTS`, `LESHY_PUBLIC_URL`, `LESHY_PREFIX` from the environment.
 
 #### Scenario: Deception settings
 - **WHEN** only the upstream is set
-- **THEN** there is no tarpit or link injection, and disruption reaches only flagged agents
+- **THEN** tarpit delays, decoys and hidden links are on, and bots still stay within the fixed share of delayed connections
 
 ### Requirement: Write and routing settings
-The system SHALL read `LESHY_SHADOW_WRITES`, `LESHY_PROTECTED_WRITES`, `LESHY_FORM_ROUTES`, `LESHY_SEQUENCES`, `LESHY_SHADOW_UPSTREAM` from the environment.
+The system SHALL read `LESHY_PROTECTED_WRITES`, `LESHY_FORM_ROUTES`, `LESHY_SEQUENCES`, `LESHY_SHADOW_UPSTREAM` from the environment.
 
 #### Scenario: Write and routing settings
 - **WHEN** only the upstream is set
-- **THEN** there is no write shadowing or shadow upstream
+- **THEN** writes by flagged clients are shadowed and there is no shadow upstream
+
+### Requirement: Behaviour is not switchable
+The system SHALL NOT read any setting that enables or disables traps, breadcrumbs, hidden links, confusion, isolation or shadowed writes. Those behaviours SHALL be always on, and their only controls SHALL be the mode and the kill switch `LESHY_MODE=report`.
+
+#### Scenario: Removed switch
+- **WHEN** `LESHY_DISABLED_TRAPS=all` is set
+- **THEN** startup fails and names the variable as unknown
 
 ### Requirement: Dashboard settings
 The system SHALL read `LESHY_DASHBOARD_LISTEN`, `LESHY_DASHBOARD_RETENTION_DAYS` and `LESHY_DASHBOARD_CAPACITY` from the environment, defaulting retention to 7 days and capacity to 1000.

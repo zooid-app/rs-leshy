@@ -4,8 +4,6 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
-use crate::trap::Trap;
-
 const PREFIX: &str = "LESHY_";
 const MIN_KEY_BYTES: usize = 32;
 
@@ -15,13 +13,6 @@ pub enum Mode {
     #[default]
     Decoy,
     Block,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum DecoyWhen {
-    #[default]
-    NotFound,
-    Always,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -97,29 +88,6 @@ pub struct SequenceRule {
     pub window: Duration,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DeceptionSwitches {
-    pub breadcrumbs: bool,
-    pub inject_links: bool,
-    pub disruption: bool,
-}
-
-impl Default for DeceptionSwitches {
-    fn default() -> Self {
-        Self {
-            breadcrumbs: false,
-            inject_links: false,
-            disruption: true,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ActionSwitches {
-    pub isolate: bool,
-    pub shadow_writes: bool,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub upstream: String,
@@ -129,7 +97,6 @@ pub struct Config {
     pub dashboard_retention: Duration,
     pub dashboard_capacity: usize,
     pub mode: Mode,
-    pub decoy_when: DecoyWhen,
     pub request_timeout: Duration,
     pub header_timeout: Duration,
     pub idle_timeout: Duration,
@@ -139,8 +106,6 @@ pub struct Config {
     pub flag_ttl: Duration,
     pub flag_capacity: usize,
     pub secret_key: Option<SecretKey>,
-    pub disabled_traps: Vec<Trap>,
-    pub deception: DeceptionSwitches,
     pub wave_threshold: usize,
     pub wave_window: Duration,
     pub allow_cidrs: Vec<Cidr>,
@@ -150,7 +115,6 @@ pub struct Config {
     pub ja4_header: Option<String>,
     pub tarpit: Option<Duration>,
     pub decoy_hosts: Vec<String>,
-    pub actions: ActionSwitches,
     pub public_url: Option<String>,
     pub prefix: String,
     pub protected_writes: Vec<String>,
@@ -193,7 +157,6 @@ impl Config {
             dashboard_retention: Duration::from_hours(168),
             dashboard_capacity: 1000,
             mode: Mode::default(),
-            decoy_when: DecoyWhen::default(),
             request_timeout: Duration::from_secs(30),
             header_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(60),
@@ -203,8 +166,6 @@ impl Config {
             flag_ttl: Duration::from_secs(3600),
             flag_capacity: 10_000,
             secret_key: None,
-            disabled_traps: Vec::new(),
-            deception: DeceptionSwitches::default(),
             wave_threshold: 15,
             wave_window: Duration::from_secs(60),
             allow_cidrs: Vec::new(),
@@ -212,9 +173,8 @@ impl Config {
             allow_token: None,
             block_cidrs: Vec::new(),
             ja4_header: None,
-            tarpit: None,
+            tarpit: Some(Duration::from_millis(2000)),
             decoy_hosts: Vec::new(),
-            actions: ActionSwitches::default(),
             public_url: None,
             prefix: "/_internal".to_owned(),
             protected_writes: Vec::new(),
@@ -281,13 +241,6 @@ impl Config {
                     _ => return Err(invalid("report, decoy or block")),
                 };
             }
-            "LESHY_DECOY_WHEN" => {
-                self.decoy_when = match value {
-                    "not-found" => DecoyWhen::NotFound,
-                    "always" => DecoyWhen::Always,
-                    _ => return Err(invalid("not-found or always")),
-                };
-            }
             "LESHY_REQUEST_TIMEOUT_MS" => {
                 self.request_timeout = millis(value).ok_or_else(|| invalid("milliseconds > 0"))?;
             }
@@ -333,15 +286,6 @@ impl Config {
                     return Err(invalid("at least 32 bytes"));
                 }
                 self.secret_key = Some(SecretKey(value.to_owned()));
-            }
-            "LESHY_DISABLED_TRAPS" => {
-                self.disabled_traps = value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty())
-                    .map(Trap::from_id)
-                    .collect::<Option<_>>()
-                    .ok_or_else(|| invalid("a comma separated list of trap ids"))?;
             }
             _ => return Ok(false),
         }
@@ -398,27 +342,15 @@ impl Config {
             expected,
         };
         match name {
-            "LESHY_BREADCRUMBS" => {
-                self.deception.breadcrumbs =
-                    parse_bool(value).ok_or_else(|| invalid("true or false"))?;
-            }
             "LESHY_TARPIT_MS" => {
                 let millis = value
                     .parse::<u64>()
                     .map_err(|_error| invalid("milliseconds >= 0"))?;
                 self.tarpit = (millis > 0).then(|| Duration::from_millis(millis));
             }
-            "LESHY_INJECT_LINKS" => {
-                self.deception.inject_links =
-                    parse_bool(value).ok_or_else(|| invalid("true or false"))?;
-            }
             "LESHY_DECOY_HOSTS" => {
                 self.decoy_hosts = parse_list(value, decoy_host)
                     .ok_or_else(|| invalid("a comma separated list of host names"))?;
-            }
-            "LESHY_DISRUPTION" => {
-                self.deception.disruption =
-                    parse_bool(value).ok_or_else(|| invalid("true or false"))?;
             }
             "LESHY_PUBLIC_URL" => {
                 self.public_url =
@@ -443,13 +375,6 @@ impl Config {
             expected,
         };
         match name {
-            "LESHY_ISOLATE" => {
-                self.actions.isolate = parse_bool(value).ok_or_else(|| invalid("true or false"))?;
-            }
-            "LESHY_SHADOW_WRITES" => {
-                self.actions.shadow_writes =
-                    parse_bool(value).ok_or_else(|| invalid("true or false"))?;
-            }
             "LESHY_PROTECTED_WRITES" => {
                 self.protected_writes = parse_list(value, path)
                     .ok_or_else(|| invalid("a comma separated list of paths"))?;
@@ -469,14 +394,6 @@ impl Config {
             _ => return Ok(false),
         }
         Ok(true)
-    }
-}
-
-fn parse_bool(value: &str) -> Option<bool> {
-    match value {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
     }
 }
 
@@ -623,13 +540,26 @@ mod tests {
         assert_eq!(config.dashboard_retention, Duration::from_hours(168));
         assert_eq!(config.dashboard_capacity, 1000);
         assert_eq!(config.prefix, "/_internal");
-        assert!(config.deception.disruption);
+        assert_eq!(config.tarpit, Some(Duration::from_millis(2000)));
     }
 
     #[test]
-    fn request_timeout_is_configurable() {
-        let config = load(&[("LESHY_REQUEST_TIMEOUT_MS", "1500")]).unwrap();
-        assert_eq!(config.request_timeout, Duration::from_millis(1500));
+    fn behaviour_switches_are_gone() {
+        for name in [
+            "LESHY_DISABLED_TRAPS",
+            "LESHY_DECOY_WHEN",
+            "LESHY_BREADCRUMBS",
+            "LESHY_INJECT_LINKS",
+            "LESHY_DISRUPTION",
+            "LESHY_ISOLATE",
+            "LESHY_SHADOW_WRITES",
+        ] {
+            assert_eq!(
+                load(&[(name, "true")]),
+                Err(ConfigError::Unknown(name.to_owned())),
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -698,5 +628,18 @@ mod tests {
         assert_eq!(config.allow_cidrs.len(), 2);
         assert_eq!(config.decoy_hosts.len(), 2);
         assert!(config.tarpit.is_none());
+    }
+
+    #[test]
+    fn timeouts_and_limits_stay_configurable() {
+        let config = load(&[
+            ("LESHY_REQUEST_TIMEOUT_MS", "1500"),
+            ("LESHY_MAX_CONNECTIONS", "32"),
+            ("LESHY_WAVE_THRESHOLD", "5"),
+        ])
+        .unwrap();
+        assert_eq!(config.request_timeout, Duration::from_millis(1500));
+        assert_eq!(config.max_connections, 32);
+        assert_eq!(config.wave_threshold, 5);
     }
 }
