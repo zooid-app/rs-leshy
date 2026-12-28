@@ -1,4 +1,4 @@
-//! spec: openspec/changes/bootstrap-leshy/specs/decoys/spec.md
+//! spec: openspec/specs/decoys/spec.md
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reply {

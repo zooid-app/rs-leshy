@@ -1,4 +1,4 @@
-//! spec: openspec/changes/bootstrap-leshy/specs/observability/spec.md
+//! spec: openspec/specs/observability/spec.md
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -85,6 +85,7 @@ struct MetricsState {
     forgeries: u64,
     trap_hits: u64,
     waves: u64,
+    breadth_events: u64,
     shadowed_writes: u64,
     delayed: u64,
     actor_ai_agent: u64,
@@ -149,6 +150,10 @@ impl Telemetry {
 
     pub fn wave(&self) {
         self.with_state(|state| state.waves = state.waves.saturating_add(1));
+    }
+
+    pub fn breadth(&self) {
+        self.with_state(|state| state.breadth_events = state.breadth_events.saturating_add(1));
     }
 
     pub fn shadowed_write(&self) {
@@ -232,11 +237,12 @@ impl Telemetry {
         }
         let _ = writeln!(
             out,
-            "leshy_secret_replays_total {}\nleshy_secret_forgeries_total {}\nleshy_trap_hits_total {}\nleshy_attack_waves_total {}\nleshy_shadowed_writes_total {}\nleshy_delayed_responses_total {}",
+            "leshy_secret_replays_total {}\nleshy_secret_forgeries_total {}\nleshy_trap_hits_total {}\nleshy_attack_waves_total {}\nleshy_breadth_events_total {}\nleshy_shadowed_writes_total {}\nleshy_delayed_responses_total {}",
             state.replays,
             state.forgeries,
             state.trap_hits,
             state.waves,
+            state.breadth_events,
             state.shadowed_writes,
             state.delayed
         );

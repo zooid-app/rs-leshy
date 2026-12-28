@@ -1,0 +1,35 @@
+groups:
+  - name: leshy
+    rules:
+      - alert: LeshySecretReplay
+        expr: increase(leshy_secret_replays_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: Watermarked secret replayed through leshy
+          description: A secret minted by leshy was sent back to the proxy. Read stdout JSON events with event=secret_replay and join token_ids with the trap_hit that handed the secret out.
+      - alert: LeshyAttackWave
+        expr: increase(leshy_attack_waves_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: Attack wave flagged a client
+          description: A client crossed the suspicious request threshold. Use event=wave and event=probe in the JSON logs for the address and signals.
+      - alert: LeshyBlockedBurst
+        expr: increase(leshy_requests_total{verdict="block"}[5m]) > 20
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: Blocked client burst
+          description: More than 20 requests were answered 403 in five minutes.
+      - alert: LeshyShadowedWrites
+        expr: increase(leshy_shadowed_writes_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: Write by a flagged client shadowed
+          description: A flagged client sent an unsafe method while write shadowing was enabled. The upstream did not receive it.

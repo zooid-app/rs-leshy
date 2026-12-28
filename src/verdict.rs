@@ -1,4 +1,4 @@
-//! spec: openspec/changes/bootstrap-leshy/specs/detection-response/spec.md
+//! spec: openspec/specs/detection-response/spec.md
 
 use crate::config::{DecoyWhen, Mode};
 use crate::trap::Trap;

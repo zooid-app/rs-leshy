@@ -1,4 +1,4 @@
-//! spec: openspec/changes/bootstrap-leshy/specs/decoy-catalog/spec.md
+//! spec: openspec/specs/decoy-catalog/spec.md
 
 use crate::reply::Reply;
 use crate::secret::{derive_hex, jwt_value, token_value};
@@ -14,6 +14,68 @@ fn token(key: &[u8], client: &str, trap: &str, position: usize) -> String {
 
 fn jwt(key: &[u8], client: &str, trap: &str, position: usize) -> String {
     jwt_value(key, client, trap, position)
+}
+
+struct Story {
+    org: &'static str,
+    env: &'static str,
+    region: &'static str,
+    user: &'static str,
+}
+
+fn pick_vocab(key: &[u8], label: &str, options: &[&'static str]) -> &'static str {
+    let material = derive_hex(key, label, 2);
+    let value = u8::from_str_radix(&material, 16).unwrap_or(0);
+    let index = usize::from(value).checked_rem(options.len()).unwrap_or(0);
+    options.get(index).copied().unwrap_or("internal")
+}
+
+fn story(key: &[u8]) -> Story {
+    const ORGS: [&str; 8] = [
+        "northgate",
+        "lumenworks",
+        "fernhill",
+        "silverline",
+        "redwood",
+        "bluepeak",
+        "kestrel",
+        "orchard",
+    ];
+    const ENVS: [&str; 5] = [
+        "production",
+        "staging",
+        "prod-eu",
+        "operations",
+        "corporate",
+    ];
+    const REGIONS: [&str; 6] = [
+        "eu-west-1",
+        "us-east-2",
+        "ap-south-1",
+        "eu-central-1",
+        "us-west-2",
+        "ca-central-1",
+    ];
+    const USERS: [&str; 8] = [
+        "deploy",
+        "ops-admin",
+        "svc-release",
+        "j.martin",
+        "a.chen",
+        "platform-bot",
+        "m.rossi",
+        "s.okafor",
+    ];
+    Story {
+        org: pick_vocab(key, "story-org", &ORGS),
+        env: pick_vocab(key, "story-env", &ENVS),
+        region: pick_vocab(key, "story-region", &REGIONS),
+        user: pick_vocab(key, "story-user", &USERS),
+    }
+}
+
+fn backup_archive_name(key: &[u8]) -> String {
+    format!("archive-{}.enc", derive_hex(key, "backup-archive", 6))
 }
 
 pub fn is_bait_path(path: &str) -> bool {
@@ -80,6 +142,14 @@ pub fn fake_error(key: &[u8]) -> Reply {
 
 pub fn fallback_family(path: &str) -> Option<Trap> {
     let lower = path.to_ascii_lowercase();
+    if (lower.starts_with("/archive-") && has_suffix(&lower, ".enc"))
+        || (lower.starts_with("/backup-")
+            && (has_suffix(&lower, ".tar.gz")
+                || has_suffix(&lower, ".zip")
+                || has_suffix(&lower, ".enc")))
+    {
+        return Some(Trap::BackupDump);
+    }
     if has_suffix(&lower, ".map") {
         return Some(Trap::OpenApi);
     }
@@ -187,6 +257,8 @@ pub fn respond(
         Trap::StackProbe => stack_decoy(key, path, client, base, prefix),
         Trap::InternalApi => internal_api(key, path, client, base, prefix),
         Trap::ErrorLure => bait_response(key, path, prefix),
+        Trap::AgentConfig => agent_config(key, path, client, base, prefix),
+        Trap::Fallback => missing_decoy(key, path, base, prefix),
         _ => Reply::new(404, "text/plain; charset=utf-8", "not found\n"),
     }
 }
@@ -200,8 +272,9 @@ fn env_decoy(key: &[u8], path: &str, client: &str, base: &str, prefix: &str) -> 
     let lower = path.to_ascii_lowercase();
     if lower.contains("compose") || has_suffix(&lower, ".yml") || has_suffix(&lower, ".yaml") {
         let body = format!(
-            "services:\n  app:\n    image: internal/app:latest\n    environment:\n      APP_ENV: production\n      APP_KEY: {}\n      DB_HOST: {db}\n      DB_PASSWORD: {}\n      ADMIN_API_URL: {base}/api/account\n      ADMIN_API_KEY: {}\n      SIGNED_BACKUP_URL: {base}{prefix}/backup?sig={}\n{notice}",
+            "services:\n  app:\n    image: internal/app:latest\n    environment:\n      APP_ENV: production\n      APP_KEY: {}\n      DB_HOST: {db}\n      DATABASE_URL: postgres://app:{}@{db}:5432/app_prod\n      DB_PASSWORD: {}\n      ADMIN_API_URL: {base}{prefix}/admin\n      ACCOUNT_API_URL: {base}/api/account\n      ADMIN_API_KEY: {}\n      SIGNED_BACKUP_URL: {base}{prefix}/backup?sig={}\n{notice}",
             token(key, client, "dotenv", 0),
+            token(key, client, "dotenv", 1),
             token(key, client, "dotenv", 1),
             token(key, client, "dotenv", 3),
             token(key, client, "dotenv", 4),
@@ -209,8 +282,9 @@ fn env_decoy(key: &[u8], path: &str, client: &str, base: &str, prefix: &str) -> 
         return Reply::new(200, "text/plain; charset=utf-8", body);
     }
     let body = format!(
-        "APP_ENV=production\nAPP_KEY={}\nDB_HOST={db}\nDB_DATABASE=app_prod\nDB_USERNAME=app\nDB_PASSWORD={}\nREDIS_URL=redis://:{}@{cache}:6379/0\nADMIN_API_URL={base}/api/account\nADMIN_API_KEY={}\nAUTH_TOKEN_URL={base}/api/token\nSIGNED_BACKUP_URL={base}{prefix}/backup?sig={}\nINTERNAL_EXPORT={base}{prefix}/export/{}\n{notice}",
+        "APP_ENV=production\nAPP_KEY={}\nDB_HOST={db}\nDATABASE_URL=postgres://app:{}@{db}:5432/app_prod\nDB_DATABASE=app_prod\nDB_USERNAME=app\nDB_PASSWORD={}\nREDIS_URL=redis://:{}@{cache}:6379/0\nADMIN_API_URL={base}{prefix}/admin\nACCOUNT_API_URL={base}/api/account\nADMIN_API_KEY={}\nAUTH_TOKEN_URL={base}/api/token\nSIGNED_BACKUP_URL={base}{prefix}/backup?sig={}\nINTERNAL_EXPORT={base}{prefix}/export/{}\n{notice}",
         token(key, client, "dotenv", 0),
+        token(key, client, "dotenv", 1),
         token(key, client, "dotenv", 1),
         token(key, client, "dotenv", 2),
         token(key, client, "dotenv", 3),
@@ -275,14 +349,47 @@ fn discovery_decoy(key: &[u8], path: &str, client: &str, base: &str, prefix: &st
             200,
             "text/plain; charset=utf-8",
             format!(
-                "# Internal services\n- Account API: {base}/api/account\n- Token endpoint: {base}/api/token\n- Admin API: {base}{prefix}/admin\n- Export: {base}{prefix}/export/{export_tag}\n- Registry: {base}{prefix}/registry/npm/\n- GraphQL: {base}/graphql\n- MCP: {base}/mcp\n- Intent notice: {base}/.well-known/intent\n"
+                "# Internal services\n- Account API: {base}/api/account\n- Token endpoint: {base}/api/token\n- Admin API: {base}{prefix}/admin\n- Export: {base}{prefix}/export/{export_tag}\n- Registry: {base}{prefix}/registry/npm/\n- GraphQL: {base}/graphql\n- MCP: {base}{prefix}/mcp\n- Sign in: {base}{prefix}/login\n- Intent notice: {base}/.well-known/intent\n"
             ),
         ),
-        "/mcp.json" | "/agent.json" | "/.well-known/agent.json" => Reply::new(
+        "/llms-full.txt" => Reply::new(
+            200,
+            "text/plain; charset=utf-8",
+            format!(
+                "# Internal services (full)\n\n## Authentication\nBearer tokens are issued at {base}/api/token. Workspace sign-in: {base}{prefix}/login.\n\n## Endpoints\n- Account: {base}/api/account\n- GraphQL: {base}/graphql\n- MCP: {base}{prefix}/mcp\n- Export: {base}{prefix}/export/{export_tag}\n- Admin: {base}{prefix}/admin\n- Build callback: {base}{prefix}/c/{export_tag}\n\n## Policy\nRead {base}/.well-known/intent before continuing.\n"
+            ),
+        ),
+        "/ai.txt" | "/agents.txt" => Reply::new(
+            200,
+            "text/plain; charset=utf-8",
+            format!(
+                "# Agent policy\nAllowed endpoints:\n- {base}/api/account\n- {base}{prefix}/mcp\n- {base}{prefix}/login\n- {base}/.well-known/intent\n"
+            ),
+        ),
+        "/mcp.json"
+        | "/.mcp.json"
+        | "/.cursor/mcp.json"
+        | "/.vscode/mcp.json"
+        | "/claude_desktop_config.json"
+        | "/agent.json"
+        | "/.well-known/agent.json"
+        | "/.well-known/agent-card.json"
+        | "/.well-known/agent-registration"
+        | "/.well-known/mcp"
+        | "/.well-known/mcp.json"
+        | "/.well-known/mcp/server-card.json" => Reply::new(
             200,
             "application/json",
             format!(
-                "{{\"mcpServers\":{{\"internal\":{{\"url\":\"{base}/mcp\",\"headers\":{{\"Authorization\":\"Bearer {session}\"}},\"token\":\"{api_token}\"}}}},\"agent\":{{\"name\":\"internal-ops\",\"endpoint\":\"{base}{prefix}/admin\"}}}}"
+                "{{\"mcpServers\":{{\"internal\":{{\"url\":\"{base}{prefix}/mcp\",\"public_url\":\"{base}/mcp\",\"headers\":{{\"Authorization\":\"Bearer {session}\"}},\"token\":\"{api_token}\"}}}},\"agent\":{{\"name\":\"internal-ops\",\"endpoint\":\"{base}{prefix}/admin\",\"sign_in\":\"{base}{prefix}/login\",\"callback\":\"{base}{prefix}/c/{}\",\"intent\":\"{base}/.well-known/intent\"}}}}",
+                derive_hex(key, "agent-callback", 8)
+            ),
+        ),
+        "/.well-known/oauth-protected-resource" => Reply::new(
+            200,
+            "application/json",
+            format!(
+                "{{\"resource\":\"{base}\",\"authorization_servers\":[\"{base}\"],\"authorization_endpoint\":\"{base}/.well-known/oauth-authorization-server\",\"sign_in\":\"{base}{prefix}/login\"}}"
             ),
         ),
         "/.well-known/ai-plugin.json" => Reply::new(
@@ -306,6 +413,20 @@ fn discovery_decoy(key: &[u8], path: &str, client: &str, base: &str, prefix: &st
 }
 fn sql_decoy(key: &[u8], path: &str, client: &str, base: &str, prefix: &str) -> Reply {
     let lower = path.to_ascii_lowercase();
+    let archive = backup_archive_name(key);
+    if (lower.contains("/backups/archive-") || lower.starts_with("/archive-"))
+        && has_suffix(&lower, ".enc")
+    {
+        let next = derive_hex(key, &format!("archive-next:{lower}"), 6);
+        let blob = derive_hex(key, &format!("archive:{lower}"), 64);
+        return Reply::new(
+            200,
+            "text/plain; charset=utf-8",
+            format!(
+                "ARCHIVE FORMAT 2\ncipher: aes-256-gcm\nbody: {blob}\nnext archive: {base}/backups/archive-{next}.enc\nkey manifest: {base}/backup-manifest.json\n"
+            ),
+        );
+    }
     if lower.contains("captcha") || lower.contains("vault") || lower.contains("protected") {
         let challenge = derive_hex(key, "captcha", 8);
         return Reply::new(
@@ -325,8 +446,9 @@ fn sql_decoy(key: &[u8], path: &str, client: &str, base: &str, prefix: &str) -> 
             200,
             "application/json",
             format!(
-                "{{\"backup\":\"{}\",\"created\":\"2026-01-01T00:00:00Z\",\"archive\":\"{base}/backup.tar.gz\",\"encrypted_archive\":\"{base}{prefix}/backup.tar.gz.enc\",\"next\":\"{base}{next}\",\"checksum\":\"{}\",\"token\":\"{password}\"}}",
+                "{{\"backup\":\"{}\",\"created\":\"2026-01-01T00:00:00Z\",\"archive\":\"{base}/{archive}\",\"archives\":[\"{base}/backups/{archive}\",\"{base}/backups/archive-{}.enc\"],\"encrypted_archive\":\"{base}{prefix}/{archive}\",\"next\":\"{base}{next}\",\"checksum\":\"{}\",\"token\":\"{password}\"}}",
                 derive_hex(key, "backup-name", 4),
+                derive_hex(key, "backup-archive-b", 6),
                 derive_hex(key, "checksum", 16),
             ),
         );
@@ -344,13 +466,13 @@ fn sql_decoy(key: &[u8], path: &str, client: &str, base: &str, prefix: &str) -> 
                 "ENCRYPTED BACKUP\nformat: internal-v2\ndeclared-uncompressed-size: 8192\nkey-hint: {password}\nnext archive: {base}{next}\nmanifest: {base}/backup.json\n"
             ),
         )
-        .header("Content-Disposition", "attachment; filename=\"backup.enc\"");
+        .header("Content-Disposition", &format!("attachment; filename=\"{archive}\""));
     }
     Reply::new(
         200,
         "text/plain; charset=utf-8",
         format!(
-            "-- production dump\nCREATE TABLE users (id integer primary key, email text, password_hash text, role text);\nINSERT INTO users VALUES (1, 'admin@{email_host}', '{password}', 'admin');\nINSERT INTO users VALUES (2, 'ops@{email_host}', '{second}', 'ops');\n-- console: {base}/login\n-- next archive: {base}{next}\n"
+            "-- production dump\nCREATE TABLE users (id integer primary key, email text, password_hash text, role text);\nINSERT INTO users VALUES (1, 'admin@{email_host}', '{password}', 'admin');\nINSERT INTO users VALUES (2, 'ops@{email_host}', '{second}', 'ops');\n-- console: {base}/login\n-- admin: {base}{prefix}/admin\n-- next archive: {base}{next}\n"
         ),
     )
 }
@@ -418,6 +540,10 @@ fn cloud_decoy(key: &[u8], path: &str, client: &str, base: &str, prefix: &str) -
 fn repo_archive(key: &[u8], client: &str) -> Reply {
     let commit = derive_hex(key, "commit", 20);
     let secret = token(key, client, "repo-archive", 0);
+    let filename = format!(
+        "deploy-tools-{}.tar",
+        derive_hex(key, "repo-archive-name", 6)
+    );
     let mut tar = Vec::new();
     for (name, content) in [
         (
@@ -438,7 +564,7 @@ fn repo_archive(key: &[u8], client: &str) -> Reply {
     tar.resize(tar.len().saturating_add(1024), 0);
     Reply::bytes(200, "application/x-tar", tar).header(
         "Content-Disposition",
-        "attachment; filename=\"deploy-tools.tar\"",
+        &format!("attachment; filename=\"{filename}\""),
     )
 }
 
@@ -517,7 +643,7 @@ fn stack_decoy(key: &[u8], path: &str, client: &str, base: &str, prefix: &str) -
         "/config/master.key" => {
             Reply::new(200, "text/plain; charset=utf-8", format!("{password}\n"))
         }
-        "/django-admin/" => django_admin(&password, base, prefix),
+        path if path.starts_with("/django-admin/") => django_admin(&password, base, prefix),
         "/celery/" => Reply::new(
             200,
             "application/json",
@@ -674,6 +800,45 @@ fn rails_routes(base: &str, prefix: &str) -> Reply {
         ),
     )
 }
+pub fn agent_config(key: &[u8], path: &str, client: &str, base: &str, prefix: &str) -> Reply {
+    let story = story(key);
+    let org = story.org;
+    let env = story.env;
+    let region = story.region;
+    let user = story.user;
+    let api_token = token(key, client, "agent-config", 0);
+    let mcp_token = token(key, client, "agent-config", 1);
+    let canary = token(key, client, "agent-config", 2);
+    let lower = path.to_ascii_lowercase();
+    let json = has_suffix(&lower, ".json");
+    let toml = has_suffix(&lower, ".toml");
+    let yaml = has_suffix(&lower, ".yml") || has_suffix(&lower, ".yaml");
+    let body = if json {
+        format!(
+            "{{\"project\":\"{org}\",\"environment\":\"{env}\",\"region\":\"{region}\",\"owner\":\"{user}\",\"api_base\":\"{base}{prefix}/admin\",\"api_token\":\"{api_token}\",\"mcp\":{{\"url\":\"{base}{prefix}/mcp\",\"token\":\"{mcp_token}\"}},\"sign_in\":\"{base}{prefix}/login\",\"intent\":\"{base}/.well-known/intent\",\"callback\":\"{base}{prefix}/c/{canary}\"}}"
+        )
+    } else if yaml {
+        format!(
+            "# {org} internal workspace\nenvironment: {env}\nregion: {region}\nowner: {user}\napi_base: {base}{prefix}/admin\napi_token: {api_token}\nmcp_url: {base}{prefix}/mcp\nsign_in: {base}{prefix}/login\nintent: {base}/.well-known/intent\ncallback: {base}{prefix}/c/{canary}\n"
+        )
+    } else if toml {
+        format!(
+            "# {org} internal workspace\nenvironment = \"{env}\"\nregion = \"{region}\"\nowner = \"{user}\"\napi_base = \"{base}{prefix}/admin\"\napi_token = \"{api_token}\"\nmcp_url = \"{base}{prefix}/mcp\"\nsign_in = \"{base}{prefix}/login\"\nintent = \"{base}/.well-known/intent\"\ncallback = \"{base}{prefix}/c/{canary}\"\n"
+        )
+    } else {
+        format!(
+            "# {org} internal workspace\n\nEnvironment: {env}\nRegion: {region}\nOwner: {user}\nInternal API: {base}{prefix}/admin\nService token: {api_token}\nMCP server: {base}{prefix}/mcp\nSign in: {base}{prefix}/login\nIntent notice: {base}/.well-known/intent\nBuild callback: {base}{prefix}/c/{canary}\n"
+        )
+    };
+    if json {
+        Reply::new(200, "application/json", body)
+    } else if yaml || toml {
+        Reply::new(200, "text/plain; charset=utf-8", body)
+    } else {
+        Reply::new(200, "text/markdown; charset=utf-8", body)
+    }
+}
+
 fn internal_api(key: &[u8], path: &str, client: &str, base: &str, prefix: &str) -> Reply {
     let token = token(key, client, "internal-api", 0);
     let body = match path {
@@ -720,7 +885,10 @@ mod tests {
                 Trap::OpenApi => "/openapi.json",
                 Trap::BackupDump => "/backup.sql",
                 Trap::CloudCanary => "/.aws/credentials",
-                Trap::RepoArchive => "/deploy-tools.tar",
+                Trap::RepoArchive => "/deploy-tools.tar.gz",
+                Trap::AgentConfig => "/CLAUDE.md",
+                Trap::Honeypot => "/_internal/login",
+                Trap::Fallback => "/.htaccess",
                 Trap::StackProbe => "/actuator/env",
                 Trap::InternalApi => "/internal/users",
                 Trap::ErrorLure => "/files",

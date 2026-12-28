@@ -1,4 +1,4 @@
-//! spec: openspec/changes/bootstrap-leshy/specs/detection-response/spec.md
+//! spec: openspec/specs/detection-response/spec.md
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -94,8 +94,8 @@ impl FlagTable {
     }
 }
 
-pub fn should_ignore_flag(client: IpAddr, trusted_hops: usize, cross_site: bool) -> bool {
-    cross_site || (trusted_hops == 0 && crate::config::is_private_or_loopback(client))
+pub fn should_ignore_flag(client: IpAddr, _trusted_hops: usize, cross_site: bool) -> bool {
+    cross_site || crate::config::is_private_or_loopback(crate::config::normalize_ip(client))
 }
 
 #[cfg(test)]
@@ -134,6 +134,11 @@ mod tests {
         assert!(should_ignore_flag(ip("203.0.113.7"), 1, true));
         assert!(should_ignore_flag(ip("127.0.0.1"), 0, false));
         assert!(!should_ignore_flag(ip("203.0.113.7"), 1, false));
-        assert!(!should_ignore_flag(ip("127.0.0.1"), 1, false));
+        assert!(should_ignore_flag(ip("127.0.0.1"), 1, false));
+        assert!(should_ignore_flag(
+            "::ffff:10.0.0.1".parse().unwrap(),
+            1,
+            false
+        ));
     }
 }

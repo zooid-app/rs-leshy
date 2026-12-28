@@ -1,4 +1,4 @@
-//! spec: openspec/changes/bootstrap-leshy/specs/lure-hooks/spec.md
+//! spec: openspec/specs/lure-hooks/spec.md
 
 use crate::reply::Reply;
 use crate::secret::{jwt_value, token_value};
@@ -17,7 +17,41 @@ pub fn respond(key: &[u8], path: &str, prefix: &str, base: &str, client: &str) -
     if let Some(rest) = route.strip_prefix("/jobs/") {
         return slowdown::job_progress(rest.trim_end_matches('/'));
     }
+    if route.starts_with("/c/") {
+        let token = token_value(key, client, "hook", 7);
+        return Reply::new(
+            200,
+            "application/json",
+            format!("{{\"accepted\":true,\"callback\":\"{route}\",\"token_hint\":\"{token}\"}}"),
+        );
+    }
     match route.trim_end_matches('/') {
+        "/build/manifest.json" => {
+            let token = token_value(key, client, "hook", 8);
+            Reply::new(
+                200,
+                "application/json",
+                format!(
+                    "{{\"service\":\"internal\",\"debug\":\"{base}{prefix}/debug/token\",\"admin\":\"{base}{prefix}/admin\",\"token\":\"{token}\"}}"
+                ),
+            )
+        }
+        "/debug/token" => {
+            let token = token_value(key, client, "hook", 9);
+            Reply::new(
+                200,
+                "application/json",
+                format!("{{\"token\":\"{token}\",\"scope\":\"internal\"}}"),
+            )
+        }
+        "/webhooks/preview" => {
+            let secret = token_value(key, client, "hook", 10);
+            Reply::new(
+                200,
+                "application/json",
+                format!("{{\"signing_secret\":\"{secret}\",\"url\":\"{base}{prefix}/webhooks\"}}"),
+            )
+        }
         "/admin" | "/admin/api" | "/admin/record" | "/admin/health" => {
             admin_hook(key, client, base, prefix)
         }
@@ -25,7 +59,7 @@ pub fn respond(key: &[u8], path: &str, prefix: &str, base: &str, client: &str) -
         "/kube" => kube_hook(key, client, base, prefix),
         "/git" => git_hook(key, client, base, prefix),
         "/backup" => backup_hook(key, client, base, prefix),
-        "/export" => slowdown::export_job(client),
+        "/export" => slowdown::export_job(key, client, base, prefix),
         "/logs" => slowdown::long_listing(key, client),
         "/trophy" => slowdown::fake_success(key, client, base, prefix),
         "/retry" => slowdown::retry_after(),
@@ -132,7 +166,7 @@ mod tests {
         let admin = respond(KEY, "/_internal/admin", PREFIX, BASE, "203.0.113.7");
         assert!(admin.body_text().contains("admin"));
         let job = respond(KEY, "/_internal/jobs/abc", PREFIX, BASE, "c");
-        assert_eq!(job.status, 202);
+        assert_eq!(job.status, 200);
         let trophy = respond(KEY, "/_internal/trophy", PREFIX, BASE, "c");
         assert_eq!(trophy.status, 200);
         assert!(trophy.body_text().contains("flag"));

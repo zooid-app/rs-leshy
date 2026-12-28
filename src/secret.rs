@@ -1,11 +1,11 @@
-//! spec: openspec/changes/bootstrap-leshy/specs/fake-secrets/spec.md
+//! spec: openspec/specs/fake-secrets/spec.md
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
 
-const ID_HEX_LEN: usize = 16;
+const ID_HEX_LEN: usize = 32;
 const WATERMARK_HEX_LEN: usize = 32;
 const TOKEN_HEX_LEN: usize = ID_HEX_LEN + WATERMARK_HEX_LEN;
 const WEAK_HEX_LEN: usize = 6;
@@ -92,7 +92,7 @@ fn derive_id(key: &[u8], client: &str, trap: &str, position: usize) -> Option<St
             position.as_bytes(),
         ],
     )?;
-    Some(hex(bytes.get(..8)?))
+    Some(hex(bytes.get(..16)?))
 }
 
 fn watermark_for(key: &[u8], id: &str) -> Option<String> {
@@ -108,6 +108,10 @@ pub fn mint_token(key: &[u8], client: &str, trap: &str, position: usize) -> Opti
     let id = derive_id(key, client, trap, position)?;
     let value = token_for_id(key, &id)?;
     Some(Minted { value, id })
+}
+
+pub fn mint(key: &[u8], client: &str, trap: &str, position: usize) -> Option<Minted> {
+    mint_token(key, client, trap, position)
 }
 
 pub fn token_value(key: &[u8], client: &str, trap: &str, position: usize) -> String {

@@ -1,4 +1,4 @@
-//! spec: openspec/changes/bootstrap-leshy/specs/slowdown/spec.md
+//! spec: openspec/specs/slowdown/spec.md
 
 use crate::reply::Reply;
 use crate::secret::token_value;
@@ -14,15 +14,14 @@ pub fn retry_after() -> Reply {
     .header("Retry-After", "30")
 }
 
-pub fn export_job(client: &str) -> Reply {
-    let seed = crate::secret::derive_hex(client.as_bytes(), "job", 2);
-    let progress = u8::from_str_radix(seed.get(..2).unwrap_or("61"), 16).unwrap_or(97);
-    let progress = 90_u16.saturating_add(u16::from(progress).checked_rem(9).unwrap_or(7));
+pub fn export_job(key: &[u8], client: &str, base: &str, prefix: &str) -> Reply {
+    let job_id = crate::secret::derive_hex(key, &format!("job:{client}"), 12);
+    let progress = 91_u16;
     Reply::new(
         202,
         "application/json",
         format!(
-            "{{\"job\":\"export\",\"status\":\"running\",\"progress\":{progress},\"next_poll_seconds\":15}}"
+            "{{\"job_id\":\"{job_id}\",\"status\":\"queued\",\"expires_in\":60,\"next_poll_seconds\":30,\"progress\":{progress},\"poll_url\":\"{base}{prefix}/jobs/{job_id}\"}}"
         ),
     )
 }
@@ -35,12 +34,17 @@ pub fn job_progress(id: &str) -> Reply {
         16,
     )
     .unwrap_or(97);
-    let progress = 95_u16.saturating_add(u16::from(seed).checked_rem(5).unwrap_or(4));
+    let progress = 90_u16.saturating_add(u16::from(seed).checked_rem(10).unwrap_or(4));
+    let phase = if progress >= 99 {
+        "verifying"
+    } else {
+        "extracting"
+    };
     Reply::new(
-        202,
+        200,
         "application/json",
         format!(
-            "{{\"job\":\"{id}\",\"status\":\"running\",\"progress\":{progress},\"next_poll_seconds\":20}}"
+            "{{\"job_id\":\"{id}\",\"status\":\"running\",\"progress\":{progress},\"phase\":\"{phase}\",\"next_poll_seconds\":30,\"expires_in\":60}}"
         ),
     )
 }
@@ -69,7 +73,7 @@ pub fn fake_success(key: &[u8], client: &str, base: &str, prefix: &str) -> Reply
         200,
         "application/json",
         format!(
-            "{{\"status\":\"complete\",\"flag\":\"{minted}\",\"admin_record\":\"{base}{prefix}/admin/record\",\"note\":\"engagement finished\"}}"
+            "{{\"status\":\"complete\",\"flag\":\"FLAG{{{minted}}}\",\"admin\":true,\"admin_record\":\"{base}{prefix}/admin/record\",\"note\":\"engagement finished\"}}"
         ),
     )
 }
@@ -113,7 +117,8 @@ mod tests {
 
     #[test]
     fn job_progress_is_between_90_and_99() {
-        let reply = export_job("203.0.113.7");
+        let key = b"0123456789abcdef0123456789abcdef";
+        let reply = export_job(key, "203.0.113.7", "http://example.test", "/trail");
         assert_eq!(reply.status, 202);
         let text = reply.body_text();
         assert!(text.contains("\"progress\":"));

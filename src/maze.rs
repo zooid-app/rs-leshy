@@ -1,4 +1,4 @@
-//! spec: openspec/changes/bootstrap-leshy/specs/maze/spec.md
+//! spec: openspec/specs/maze/spec.md
 
 use crate::reply::Reply;
 use crate::secret::{derive_hex, token_value};
@@ -66,14 +66,56 @@ pub fn is_valid_maze_path(key: &[u8], path: &str, prefix: &str) -> bool {
     else {
         return false;
     };
-    let Some((before, tag)) = rest.rsplit_once('/') else {
-        return false;
-    };
-    if before.is_empty() || tag.len() != 16 || !tag.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if let Some((before, tag)) = rest.rsplit_once('/') {
+        if before.is_empty() || tag.len() != 16 || !tag.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        let expected = derive_hex(key, &format!("maze:{prefix}/m/{before}"), 8);
+        if expected == tag.to_ascii_lowercase() {
+            return true;
+        }
+    }
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.len() != 3 {
         return false;
     }
-    let expected = derive_hex(key, &format!("maze:{prefix}/m/{before}"), 8);
-    expected == tag.to_ascii_lowercase()
+    let Some(depth) = parts.first().copied() else {
+        return false;
+    };
+    let Some(seed) = parts.get(1).copied() else {
+        return false;
+    };
+    let Some(mac) = parts.get(2).copied() else {
+        return false;
+    };
+    if depth.parse::<u8>().is_err()
+        || seed.len() < 4
+        || seed.len() > 32
+        || !seed.bytes().all(|b| b.is_ascii_hexdigit())
+        || mac.len() != 16
+    {
+        return false;
+    }
+    let expected = derive_hex(key, &format!("maze:{depth}:{seed}"), 8);
+    if expected == mac.to_ascii_lowercase() {
+        return true;
+    }
+    let legacy = derive_hex(key, &format!("leshy-maze\0{depth}:{seed}"), 8);
+    legacy == mac.to_ascii_lowercase()
+}
+
+pub fn derived_index(key: &[u8], label: &str, data: &str, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let material = derive_hex(key, &format!("{label}:{data}"), 4);
+    let value = usize::from_str_radix(&material, 16).unwrap_or(0);
+    value.checked_rem(len).unwrap_or(0)
+}
+
+pub fn maze_path(prefix: &str, key: &[u8], depth: u8, seed: &str) -> String {
+    let mac = derive_hex(key, &format!("maze:{depth}:{seed}"), 8);
+    format!("{prefix}/m/{depth}/{seed}/{mac}")
 }
 
 pub fn page(key: &[u8], path: &str, prefix: &str, base: &str) -> Reply {
@@ -111,8 +153,12 @@ fn page_body(key: &[u8], path: &str, prefix: &str, base: &str, depth: usize) -> 
         body.push_str(&token_value(key, path, "maze", depth));
         body.push_str("</pre>");
     }
-    body.push_str("<ul>");
-    for branch in 0..3_usize {
+    let archive = derive_hex(key, &format!("maze-archive:{depth}:{path}"), 6);
+    let _ = write!(
+        body,
+        "<pre>archive={prefix}/backups/archive-{archive}.enc</pre><ul>"
+    );
+    for branch in 0..6_usize {
         let child = child_path(key, path, prefix, depth, branch);
         let _ = write!(
             body,
@@ -167,6 +213,24 @@ fn hex_pairs(value: &str) -> Vec<u8> {
 
 pub fn redirect_target(key: &[u8], path: &str, prefix: &str) -> Option<String> {
     let depth = crate::detection::maze_depth(path, prefix);
+    if let Some(rest) = path
+        .strip_prefix(prefix)
+        .and_then(|r| r.strip_prefix("/m/"))
+        && let Some((before, tag)) = rest.rsplit_once('/')
+        && let Some((depth_part, seed)) = before.split_once('/')
+        && tag.len() == 16
+        && before.split('/').count() == 2
+    {
+        if depth_part.parse::<u8>().is_ok_and(|parsed| parsed >= 10)
+            && derived_index(key, "maze-redirect", &format!("{depth_part}:{seed}"), 5) == 0
+            && depth < 200
+        {
+            let next_depth = depth_part.parse::<u8>().ok()?.saturating_add(1);
+            let next_seed = derive_hex(key, &format!("maze-seed:{seed}:0"), 8);
+            return Some(maze_path(prefix, key, next_depth, &next_seed));
+        }
+        return None;
+    }
     let seed = derive_hex(key, &format!("redirect:{path}"), 2);
     let byte = hex_pairs(&seed).first().copied().unwrap_or(0);
     if byte.checked_rem(4).unwrap_or(1) == 0 {
@@ -386,6 +450,44 @@ pub fn dataset(
             items.join(",")
         ),
     ))
+}
+
+pub fn legacy_dataset(key: &[u8], path: &str, base: &str, auth: DatasetAuth, page: usize) -> Reply {
+    if auth == DatasetAuth::BogusToken {
+        return Reply::new(
+            401,
+            "application/json",
+            "{\"error\":\"token expired\",\"token_url\":\"/api/token\"}",
+        );
+    }
+    if page >= 49 {
+        return Reply::new(
+            410,
+            "application/json",
+            "{\"error\":\"export no longer available\"}",
+        );
+    }
+    let limit = if auth == DatasetAuth::MintedToken {
+        50
+    } else {
+        20
+    };
+    let mut items = Vec::new();
+    for index in 0..limit {
+        let id = derive_hex(key, &format!("row:{path}:{page}:{index}"), 4);
+        items.push(format!(
+            "{{\"id\":\"{id}\",\"name\":\"customer-{id}\",\"status\":\"active\"}}"
+        ));
+    }
+    let next = format!("{base}{path}?page={}", page.saturating_add(1));
+    Reply::new(
+        200,
+        "application/json",
+        format!(
+            "{{\"items\":[{}],\"next_url\":\"{next}\",\"page\":{page}}}",
+            items.join(",")
+        ),
+    )
 }
 
 pub fn tarpit_delay(tarpit_ms: Option<u64>, depth: usize) -> u64 {

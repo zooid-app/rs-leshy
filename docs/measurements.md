@@ -1,5 +1,7 @@
 # Measurements
 
+These measurements predate the follow-up feature port and are kept as historical reference. Rerun `make bench` and `./scripts/measure.sh` on the current binary before relying on them for capacity planning.
+
 Measured in this workspace on Linux x86_64 with Rust 1.100.0, release profile, against a synthetic loopback upstream that writes each HTTP/1.1 response in one send. These are indicative local numbers, not a promise for your network or upstream.
 
 ## Binary size and build

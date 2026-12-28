@@ -18,6 +18,7 @@ src/main.rs        read the environment, start, exit codes
 src/lib.rs         module list
 src/config.rs      LESHY_* environment variables to a typed Config
 src/proxy.rs       listening, forwarding, timeouts, limits, dashboard and metrics listeners
+src/routes.rs      route table and bounded OpenAPI path parsing
 src/trap.rs        the trap catalog and path matching
 src/secret.rs      minting and recognising fake secrets
 src/flags.rs       the bounded in-memory table of flagged clients
