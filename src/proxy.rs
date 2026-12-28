@@ -1,52 +1,203 @@
-//! spec: openspec/changes/bootstrap-leshy/specs/reverse-proxy/spec.md
-//! spec: openspec/changes/bootstrap-leshy/specs/detection-response/spec.md
+//! spec: openspec/specs/reverse-proxy/spec.md
 
-use std::borrow::Cow;
-use std::collections::VecDeque;
 use std::convert::Infallible;
-use std::fmt::Write as _;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context as TaskContext, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bytes::{Bytes, BytesMut};
-use http::{
-    HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, Version,
-};
-use http_body_util::{BodyExt, Full};
+use bytes::Bytes;
+use http::header::{HeaderName, HeaderValue};
+use http::request::Parts;
+use http::{HeaderMap, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::Uri;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
-use hyper::server::conn::http1;
+use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
-use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use hyper::upgrade::OnUpgrade;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
 
-use crate::config::{Aggressiveness, Config, Mode, normalize_ip};
-use crate::flags::{ActorClass, Detection};
-use crate::render::{self, RequestView};
+use crate::actions;
+use crate::config::{Aggressiveness, Config, Mode};
+use crate::confusion;
+use crate::dashboard::{Catch, CatchRing};
+use crate::decoys;
+use crate::detection::{Detector, classify_actor, probe_signals};
+use crate::flags::{self, Actor, FlagTable};
+use crate::hooks;
+use crate::interactive::{self, InteractiveRequest, TokenUse};
+use crate::maze::{self, DatasetAuth};
 use crate::reply::Reply;
 use crate::routes::{self, RouteStatus, RouteTable};
-use crate::secret;
-use crate::telemetry::{self, Event, EventKind, Metrics};
-use crate::trap::{Trap, under};
-use crate::verdict::{self, Action, Context as VerdictContext, Decision};
+use crate::secret::{self, ScanResult};
+use crate::slowdown;
+use crate::telemetry::{Event, Telemetry};
+use crate::trap::Trap;
 
-pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
-pub struct ProxyBody(BodyKind);
+const BODY_LIMIT: usize = 16 * 1024;
+const HTML_INJECT_LIMIT: usize = 64 * 1024;
+const HOP_HEADERS: [&str; 10] = [
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "http2-settings",
+];
+const SECURITY_HEADERS: [&str; 6] = [
+    "server",
+    "x-frame-options",
+    "content-security-policy",
+    "referrer-policy",
+    "permissions-policy",
+    "strict-transport-security",
+];
 
-enum BodyKind {
-    Empty,
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+#[derive(Debug)]
+pub enum ProxyBody {
+    Incoming(Incoming),
     Full(Full<Bytes>),
-    Incoming(TimedBody),
-    Prefixed(PrefixedBody),
-    Trickle(TrickleBody),
+    Timed(Pin<Box<TimedBody>>),
+    Trickle(Pin<Box<TrickleBody>>),
+    Prefixed(Pin<Box<PrefixedBody>>),
+}
+
+pub struct TrickleBody {
+    chunks: Vec<Bytes>,
+    index: usize,
+    interval: Duration,
+    timer: Pin<Box<tokio::time::Sleep>>,
+    hold: Option<Arc<App>>,
+}
+
+impl std::fmt::Debug for TrickleBody {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("TrickleBody")
+    }
+}
+
+impl Drop for TrickleBody {
+    fn drop(&mut self) {
+        if let Some(app) = self.hold.take() {
+            app.release_delayed();
+        }
+    }
+}
+
+impl HttpBody for TrickleBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        let first = this.index == 0;
+        if !first && this.timer.as_mut().poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        let Some(chunk) = this.chunks.get(this.index).cloned() else {
+            if let Some(app) = this.hold.take() {
+                app.release_delayed();
+            }
+            return Poll::Ready(None);
+        };
+        this.index = this.index.saturating_add(1);
+        if this.index >= this.chunks.len() {
+            if let Some(app) = this.hold.take() {
+                app.release_delayed();
+            }
+        } else {
+            let now = tokio::time::Instant::now();
+            let deadline = now.checked_add(this.interval).unwrap_or(now);
+            this.timer.as_mut().reset(deadline);
+        }
+        Poll::Ready(Some(Ok(Frame::data(chunk))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.index >= self.chunks.len()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::default()
+    }
+}
+
+pub struct TimedBody {
+    inner: ProxyBody,
+    idle: Duration,
+    timer: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl std::fmt::Debug for TimedBody {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("TimedBody")
+    }
+}
+
+impl TimedBody {
+    fn new(inner: ProxyBody, idle: Duration) -> Self {
+        Self {
+            inner,
+            idle,
+            timer: Box::pin(tokio::time::sleep(idle)),
+        }
+    }
+}
+
+impl ProxyBody {
+    pub fn from_bytes(bytes: Bytes) -> Self {
+        Self::Full(Full::new(bytes))
+    }
+
+    fn with_idle_timeout(body: Self, idle: Duration) -> Self {
+        Self::Timed(Box::pin(TimedBody::new(body, idle)))
+    }
+
+    fn trickle(body: &[u8], interval: Duration, hold: Option<Arc<App>>) -> Self {
+        let length = body.len();
+        let chunk_size = length
+            .checked_add(3)
+            .unwrap_or(length)
+            .checked_div(4)
+            .unwrap_or(length)
+            .max(1);
+        let chunks = body
+            .chunks(chunk_size)
+            .map(Bytes::copy_from_slice)
+            .collect();
+        Self::Trickle(Box::pin(TrickleBody {
+            chunks,
+            index: 0,
+            interval,
+            timer: Box::pin(tokio::time::sleep(interval)),
+            hold,
+        }))
+    }
+
+    fn prefixed(prefix: Bytes, overflow: Bytes, inner: Option<ProxyBody>) -> Self {
+        Self::Prefixed(Box::pin(PrefixedBody {
+            prefix,
+            overflow,
+            inner: inner.map(Box::new),
+        }))
+    }
 }
 
 impl HttpBody for ProxyBody {
@@ -56,53 +207,163 @@ impl HttpBody for ProxyBody {
     fn poll_frame(
         self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
-        match &mut self.get_mut().0 {
-            BodyKind::Empty => Poll::Ready(None),
-            BodyKind::Full(body) => match Pin::new(body).poll_frame(cx) {
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            Self::Incoming(body) => match Pin::new(body).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
+                Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(Box::new(error)))),
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            },
+            Self::Full(body) => match Pin::new(body).poll_frame(cx) {
                 Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
                 Poll::Ready(Some(Err(never))) => match never {},
                 Poll::Ready(None) => Poll::Ready(None),
                 Poll::Pending => Poll::Pending,
             },
-            BodyKind::Incoming(body) => Pin::new(body).poll_frame(cx),
-            BodyKind::Prefixed(body) => Pin::new(body).poll_frame(cx),
-            BodyKind::Trickle(body) => Pin::new(body).poll_frame(cx),
+            Self::Timed(body) => body.as_mut().poll_frame(cx),
+            Self::Trickle(body) => body.as_mut().poll_frame(cx),
+            Self::Prefixed(body) => body.as_mut().poll_frame(cx),
         }
     }
 
     fn is_end_stream(&self) -> bool {
-        match &self.0 {
-            BodyKind::Empty => true,
-            BodyKind::Full(body) => body.is_end_stream(),
-            BodyKind::Incoming(body) => body.is_end_stream(),
-            BodyKind::Prefixed(body) => body.is_end_stream(),
-            BodyKind::Trickle(_) => false,
+        match self {
+            Self::Incoming(body) => body.is_end_stream(),
+            Self::Full(body) => body.is_end_stream(),
+            Self::Timed(body) => body.inner.is_end_stream(),
+            Self::Trickle(body) => body.is_end_stream(),
+            Self::Prefixed(body) => body.is_end_stream(),
         }
     }
 
     fn size_hint(&self) -> SizeHint {
-        match &self.0 {
-            BodyKind::Empty => SizeHint::with_exact(0),
-            BodyKind::Full(body) => body.size_hint(),
-            BodyKind::Incoming(body) => body.size_hint(),
-            BodyKind::Prefixed(body) => body.size_hint(),
-            BodyKind::Trickle(_) => SizeHint::default(),
+        match self {
+            Self::Incoming(body) => body.size_hint(),
+            Self::Full(body) => body.size_hint(),
+            Self::Timed(body) => body.inner.size_hint(),
+            Self::Trickle(body) => body.size_hint(),
+            Self::Prefixed(body) => body.size_hint(),
         }
     }
 }
-type UpstreamClient = Client<HttpConnector, ProxyBody>;
-type TunnelSender = mpsc::UnboundedSender<tokio::task::JoinHandle<()>>;
 
-const MAX_TRAP_BODY: usize = 16 * 1024;
-const MAX_HTML_INJECT: usize = 64 * 1024;
-const TARPIT_RAMP_DEPTH: u64 = 8;
+impl HttpBody for TimedBody {
+    type Data = Bytes;
+    type Error = BoxError;
 
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                let now = tokio::time::Instant::now();
+                let deadline = match now.checked_add(this.idle) {
+                    Some(deadline) => deadline,
+                    None => now,
+                };
+                this.timer.as_mut().reset(deadline);
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(error))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => {
+                if this.timer.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(Some(Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "idle timeout",
+                    )))))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+pub struct PrefixedBody {
+    prefix: Bytes,
+    overflow: Bytes,
+    inner: Option<Box<ProxyBody>>,
+}
+
+impl std::fmt::Debug for PrefixedBody {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("PrefixedBody")
+    }
+}
+
+impl HttpBody for PrefixedBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if !this.prefix.is_empty() {
+            let chunk = std::mem::take(&mut this.prefix);
+            return Poll::Ready(Some(Ok(Frame::data(chunk))));
+        }
+        if !this.overflow.is_empty() {
+            let chunk = std::mem::take(&mut this.overflow);
+            return Poll::Ready(Some(Ok(Frame::data(chunk))));
+        }
+        match this.inner.as_mut() {
+            Some(inner) => Pin::new(inner.as_mut()).poll_frame(cx),
+            None => Poll::Ready(None),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.prefix.is_empty()
+            && self.overflow.is_empty()
+            && self.inner.as_deref().is_none_or(ProxyBody::is_end_stream)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let prefix = u64::try_from(self.prefix.len()).unwrap_or(u64::MAX);
+        let overflow = u64::try_from(self.overflow.len()).unwrap_or(u64::MAX);
+        let inner = self
+            .inner
+            .as_deref()
+            .map_or_else(|| SizeHint::with_exact(0), ProxyBody::size_hint);
+        if let Some(exact) = inner.exact() {
+            return SizeHint::with_exact(prefix.saturating_add(overflow).saturating_add(exact));
+        }
+        let lower = prefix
+            .saturating_add(overflow)
+            .saturating_add(inner.lower());
+        let mut hint = SizeHint::default();
+        hint.set_lower(lower);
+        if let Some(upper) = inner
+            .upper()
+            .and_then(|upper| prefix.checked_add(overflow)?.checked_add(upper))
+        {
+            hint.set_upper(upper);
+        }
+        hint
+    }
+}
+
+#[derive(Debug)]
 struct RouteSnapshot {
     table: Arc<RouteTable>,
     authoritative: bool,
 }
 
+#[derive(Debug)]
 struct RouteState {
     app_patterns: Vec<String>,
     snapshot: Arc<RouteSnapshot>,
@@ -135,69 +396,64 @@ impl RouteState {
     }
 }
 
-pub struct Runtime {
-    config: Arc<Config>,
-    key: Arc<Vec<u8>>,
-    detection: Mutex<Detection>,
-    metrics: Arc<Metrics>,
-    requests: AtomicU64,
-    delayed: Arc<AtomicUsize>,
+#[derive(Debug)]
+pub struct App {
+    config: Config,
+    key: Vec<u8>,
+    telemetry: Telemetry,
+    flags: Mutex<FlagTable>,
+    detector: Mutex<Detector>,
+    sequences: Mutex<actions::SequenceTracker>,
+    catches: Mutex<CatchRing>,
+    routes: Mutex<RouteState>,
     security_headers: Mutex<Vec<(String, String)>>,
-    routes: RwLock<RouteState>,
-    client: UpstreamClient,
+    delayed: AtomicUsize,
+    tunnels: AtomicUsize,
+    tunnel_done: tokio::sync::Notify,
+    request_seq: AtomicU64,
+    retention_days: u64,
 }
 
-fn security_header_name(name: &str) -> Option<&'static str> {
-    match name {
-        "content-security-policy" => Some("content-security-policy"),
-        "x-content-type-options" => Some("x-content-type-options"),
-        "x-frame-options" => Some("x-frame-options"),
-        "referrer-policy" => Some("referrer-policy"),
-        "permissions-policy" => Some("permissions-policy"),
-        "strict-transport-security" => Some("strict-transport-security"),
-        "server" => Some("server"),
-        _ => None,
-    }
-}
-
-impl Runtime {
-    pub fn new(config: Config, key: Vec<u8>, metrics: Arc<Metrics>) -> Self {
-        let detection = Detection::new(config.flag_ttl, config.flag_capacity);
-        let routes = RwLock::new(RouteState::new(config.app_paths.clone()));
-        let mut connector = HttpConnector::new();
-        connector.set_nodelay(true);
-        connector.enforce_http(true);
-        let client = Client::builder(TokioExecutor::new()).build(connector);
+impl App {
+    fn new(config: Config, key: Vec<u8>) -> Self {
+        let retention_ms = actions::duration_ms(config.dashboard_retention);
+        let retention_days = retention_ms.checked_div(86_400_000).unwrap_or(7).max(1);
+        let flag_table = FlagTable::new(config.flag_capacity, config.flag_ttl);
+        let detector = Detector::new(
+            config.flag_capacity,
+            config.wave_threshold,
+            actions::duration_ms(config.wave_window),
+        );
+        let sequences = actions::SequenceTracker::new(config.flag_capacity);
+        let catches = CatchRing::new(config.dashboard_capacity, retention_ms);
+        let routes = RouteState::new(config.app_paths.clone());
         Self {
-            config: Arc::new(config),
-            key: Arc::new(key),
-            detection: Mutex::new(detection),
-            metrics,
-            requests: AtomicU64::new(0),
-            delayed: Arc::new(AtomicUsize::new(0)),
+            telemetry: Telemetry::new(),
+            flags: Mutex::new(flag_table),
+            detector: Mutex::new(detector),
+            sequences: Mutex::new(sequences),
+            catches: Mutex::new(catches),
+            routes: Mutex::new(routes),
             security_headers: Mutex::new(Vec::new()),
-            routes,
-            client,
+            delayed: AtomicUsize::new(0),
+            tunnels: AtomicUsize::new(0),
+            tunnel_done: tokio::sync::Notify::new(),
+            request_seq: AtomicU64::new(0),
+            retention_days,
+            config,
+            key,
         }
-    }
-
-    fn route_snapshot(&self) -> Arc<RouteSnapshot> {
-        let state = self
-            .routes
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Arc::clone(&state.snapshot)
     }
 
     fn route_status(&self, path: &str) -> RouteStatus {
         if self.config.app_paths.is_empty() && self.config.openapi_url.is_none() {
             return RouteStatus::Untracked;
         }
-        let snapshot = self.route_snapshot();
-        if !snapshot.authoritative {
+        let state = lock(&self.routes);
+        if !state.snapshot.authoritative {
             return RouteStatus::Untracked;
         }
-        if snapshot.table.matches(path) {
+        if state.snapshot.table.matches(path) {
             RouteStatus::Owned
         } else {
             RouteStatus::Missing
@@ -205,1009 +461,640 @@ impl Runtime {
     }
 
     fn install_openapi_paths(&self, paths: &[String]) -> bool {
-        let mut state = self
-            .routes
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.install_openapi(paths)
+        lock(&self.routes).install_openapi(paths)
     }
 
-    fn detection(&self) -> MutexGuard<'_, Detection> {
-        self.detection
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn next_seq(&self) -> u64 {
-        self.requests.fetch_add(1, Ordering::Relaxed)
-    }
-
-    fn try_delay(&self) -> Option<DelayPermit> {
-        let limit = self
+    fn try_delayed(&self) -> bool {
+        let max = self
             .config
             .max_connections
             .checked_div(4)
-            .unwrap_or(1)
+            .unwrap_or(0)
             .max(1);
-        loop {
-            let current = self.delayed.load(Ordering::Relaxed);
-            if current >= limit {
-                return None;
+        self.delayed
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < max).then_some(count.saturating_add(1))
+            })
+            .is_ok()
+    }
+
+    fn release_delayed(&self) {
+        let _ = self
+            .delayed
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                Some(count.saturating_sub(1))
+            });
+    }
+}
+
+pub async fn run(config: Config, key: Vec<u8>, generated_key: bool) -> Result<(), String> {
+    if generated_key {
+        eprintln!(
+            "leshy: warning: LESHY_SECRET_KEY is not set; generated a random key, replays will not be recognised after a restart"
+        );
+    }
+    if config.mode == Mode::Block && config.trusted_proxy_hops == 0 {
+        eprintln!(
+            "leshy: warning: block mode with LESHY_TRUSTED_PROXY_HOPS=0 does not flag private or loopback peers"
+        );
+    }
+    if let Some(addr) = config.dashboard_listen
+        && !crate::config::is_loopback_or_private(addr)
+    {
+        eprintln!("leshy: warning: dashboard on {addr} has no authentication");
+    }
+    let app = Arc::new(App::new(config, key));
+    let openapi_handle = app
+        .config
+        .openapi_url
+        .clone()
+        .map(|url| tokio::spawn(openapi_refresh_loop(app.clone(), url)));
+    let public = TcpListener::bind(app.config.listen)
+        .await
+        .map_err(|error| format!("listen {}: {error}", app.config.listen))?;
+    let metrics = match app.config.metrics_listen {
+        Some(addr) => Some(
+            TcpListener::bind(addr)
+                .await
+                .map_err(|error| format!("metrics listen {addr}: {error}"))?,
+        ),
+        None => None,
+    };
+    let dashboard = match app.config.dashboard_listen {
+        Some(addr) => Some(
+            TcpListener::bind(addr)
+                .await
+                .map_err(|error| format!("dashboard listen {addr}: {error}"))?,
+        ),
+        None => None,
+    };
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let semaphore = Arc::new(Semaphore::new(app.config.max_connections));
+    let public_handle = tokio::spawn(accept_public(
+        app.clone(),
+        public,
+        semaphore,
+        shutdown_rx.clone(),
+    ));
+    let aux_limit = Arc::new(Semaphore::new(app.config.max_connections));
+    let metrics_handle = metrics.map(|listener| {
+        tokio::spawn(accept_metrics(
+            app.clone(),
+            listener,
+            aux_limit.clone(),
+            shutdown_rx.clone(),
+        ))
+    });
+    let dashboard_handle = dashboard.map(|listener| {
+        tokio::spawn(accept_dashboard(
+            app.clone(),
+            listener,
+            aux_limit.clone(),
+            shutdown_rx.clone(),
+        ))
+    });
+    wait_for_signal().await;
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), public_handle).await;
+    if let Some(handle) = metrics_handle {
+        handle.abort();
+    }
+    if let Some(handle) = dashboard_handle {
+        handle.abort();
+    }
+    if let Some(handle) = openapi_handle {
+        handle.abort();
+    }
+    Ok(())
+}
+
+async fn wait_for_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
             }
-            let next = current.saturating_add(1);
-            if self
-                .delayed
-                .compare_exchange(current, next, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
-                return Some(DelayPermit {
-                    counter: Arc::clone(&self.delayed),
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+}
+
+async fn accept_public(
+    app: Arc<App>,
+    listener: TcpListener,
+    semaphore: Arc<Semaphore>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            accepted = listener.accept() => {
+                let Ok((stream, peer)) = accepted else { continue; };
+                let mut permit_shutdown = shutdown.clone();
+                let permit = tokio::select! {
+                    _ = permit_shutdown.changed() => break,
+                    permit = semaphore.clone().acquire_owned() => permit,
+                };
+                let Ok(permit) = permit else { continue; };
+                let app = app.clone();
+                connections.spawn(async move {
+                    let _permit: OwnedSemaphorePermit = permit;
+                    serve_connection(app, stream, peer).await;
                 });
             }
         }
     }
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await;
+    connections.abort_all();
+}
 
-    fn remember_security_headers(&self, headers: &HeaderMap) {
-        if !headers
-            .iter()
-            .any(|(name, _)| security_header_name(name.as_str()).is_some())
-        {
-            return;
-        }
-        let mut stored = self
-            .security_headers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (name, value) in headers {
-            let Some(canonical) = security_header_name(name.as_str()) else {
-                continue;
-            };
-            let Ok(text) = value.to_str() else {
-                continue;
-            };
-            let truncated = if text.len() <= 256 {
-                text.to_owned()
-            } else {
-                text.chars().take(256).collect()
-            };
-            if let Some(slot) = stored.iter_mut().find(|(key, _)| key == canonical) {
-                if slot.1 != truncated {
-                    slot.1 = truncated;
+async fn serve_connection(app: Arc<App>, stream: TcpStream, peer: SocketAddr) {
+    let io = TokioIo::new(stream);
+    let max_buf = app.config.max_header_bytes.saturating_mul(2).max(8192);
+    let header_timeout = app.config.header_timeout;
+    let peer_ip = peer.ip();
+    let connection_app = app.clone();
+    let service = service_fn(move |request| {
+        let app = app.clone();
+        async move { handle(app, peer_ip, request).await }
+    });
+    let mut builder = server_http1::Builder::new();
+    builder
+        .header_read_timeout(header_timeout)
+        .max_buf_size(max_buf)
+        .timer(TokioTimer::new());
+    let connection = builder.serve_connection(io, service).with_upgrades();
+    let _ = connection.await;
+    if connection_app.tunnels.load(Ordering::Acquire) > 0 {
+        let wait = async {
+            loop {
+                let notified = connection_app.tunnel_done.notified();
+                if connection_app.tunnels.load(Ordering::Acquire) == 0 {
+                    break;
                 }
-            } else if stored.len() < 16 {
-                stored.push((canonical.to_owned(), truncated));
+                notified.await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(500), wait).await;
+    }
+}
+
+async fn accept_metrics(
+    app: Arc<App>,
+    listener: TcpListener,
+    semaphore: Arc<Semaphore>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else { continue; };
+                let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let app = app.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    serve_aux(app, stream, metrics_response).await;
+                });
             }
         }
     }
+}
 
-    fn apply_security_headers(&self, reply: &mut Reply) {
-        let stored = self
-            .security_headers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        for (name, value) in stored {
-            if reply.header(&name).is_none() {
-                reply.headers.push((name, value));
+async fn accept_dashboard(
+    app: Arc<App>,
+    listener: TcpListener,
+    semaphore: Arc<Semaphore>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else { continue; };
+                let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let app = app.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    serve_aux(app, stream, dashboard_response).await;
+                });
             }
         }
     }
-
-    fn jitter(&self, client: &str, path: &str, seq: u64) -> Duration {
-        let data = format!("{client}|{path}|{seq}");
-        let material = secret::sign(&self.key, "jitter", &data).unwrap_or_default();
-        let value = material
-            .get(..2)
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok())
-            .unwrap_or(0);
-        Duration::from_millis(u64::from(value % JITTER_MOD).saturating_add(1))
-    }
 }
 
-const JITTER_MOD: u8 = 8;
-
-struct DelayPermit {
-    counter: Arc<AtomicUsize>,
+async fn serve_aux(
+    app: Arc<App>,
+    stream: TcpStream,
+    respond: fn(&App, &Request<Incoming>) -> Response<Full<Bytes>>,
+) {
+    let max_buf = app.config.max_header_bytes.saturating_mul(2).max(8192);
+    let header_timeout = app.config.header_timeout;
+    let service = service_fn(move |request| {
+        let app = app.clone();
+        std::future::ready(Ok::<_, Infallible>(respond(&app, &request)))
+    });
+    let mut builder = server_http1::Builder::new();
+    builder
+        .header_read_timeout(header_timeout)
+        .max_buf_size(max_buf)
+        .timer(TokioTimer::new());
+    let _ = builder
+        .serve_connection(TokioIo::new(stream), service)
+        .await;
 }
 
-impl Drop for DelayPermit {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-struct TrickleBody {
-    chunks: VecDeque<Bytes>,
-    stagger: Duration,
-    sleep: Pin<Box<tokio::time::Sleep>>,
-    ready: bool,
-    _permit: DelayPermit,
-}
-
-impl TrickleBody {
-    fn new(body: String, stagger: Duration, permit: DelayPermit) -> Self {
-        let bytes = body.into_bytes();
-        let total = bytes.len();
-        let chunk_size = total
-            .checked_add(3)
-            .unwrap_or(total)
-            .checked_div(4)
-            .unwrap_or(total)
-            .max(1);
-        let mut chunks = VecDeque::new();
-        for chunk in bytes.chunks(chunk_size) {
-            chunks.push_back(Bytes::copy_from_slice(chunk));
-        }
-        Self {
-            chunks,
-            stagger,
-            sleep: Box::pin(tokio::time::sleep(Duration::from_millis(0))),
-            ready: true,
-            _permit: permit,
-        }
-    }
-}
-
-impl HttpBody for TrickleBody {
-    type Data = Bytes;
-    type Error = BoxError;
-
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
-        let this = self.get_mut();
-        if !this.ready {
-            match this.sleep.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(()) => this.ready = true,
-            }
-        }
-        match this.chunks.pop_front() {
-            Some(chunk) => {
-                if !this.chunks.is_empty() {
-                    let deadline = tokio::time::Instant::now()
-                        .checked_add(this.stagger)
-                        .unwrap_or_else(tokio::time::Instant::now);
-                    this.sleep.as_mut().reset(deadline);
-                    this.ready = false;
-                }
-                Poll::Ready(Some(Ok(Frame::data(chunk))))
-            }
-            None => Poll::Ready(None),
-        }
-    }
-}
-
-struct TimedBody {
-    inner: Incoming,
-    idle: Duration,
-    last_activity: tokio::time::Instant,
-    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
-}
-
-impl TimedBody {
-    fn new(inner: Incoming, idle: Duration) -> Self {
-        Self {
-            inner,
-            idle,
-            last_activity: tokio::time::Instant::now(),
-            sleep: None,
-        }
-    }
-}
-
-fn body_timeout() -> BoxError {
-    Box::new(std::io::Error::new(
-        std::io::ErrorKind::TimedOut,
-        "body idle timeout",
-    ))
-}
-
-impl HttpBody for TimedBody {
-    type Data = Bytes;
-    type Error = BoxError;
-
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
-        let this = self.get_mut();
-        if let Some(sleep) = this.sleep.as_mut()
-            && sleep.as_mut().poll(cx).is_ready()
-        {
-            return Poll::Ready(Some(Err(body_timeout())));
-        }
-        match Pin::new(&mut this.inner).poll_frame(cx) {
-            Poll::Ready(Some(Ok(frame))) => {
-                this.last_activity = tokio::time::Instant::now();
-                if let Some(sleep) = this.sleep.as_mut() {
-                    let deadline = this
-                        .last_activity
-                        .checked_add(this.idle)
-                        .unwrap_or(this.last_activity);
-                    sleep.as_mut().reset(deadline);
-                }
-                Poll::Ready(Some(Ok(frame)))
-            }
-            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(Box::new(error)))),
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => {
-                if this.sleep.is_none() {
-                    let deadline = this
-                        .last_activity
-                        .checked_add(this.idle)
-                        .unwrap_or(this.last_activity);
-                    this.sleep = Some(Box::pin(tokio::time::sleep_until(deadline)));
-                    if let Some(sleep) = this.sleep.as_mut()
-                        && sleep.as_mut().poll(cx).is_ready()
-                    {
-                        return Poll::Ready(Some(Err(body_timeout())));
-                    }
-                }
-                Poll::Pending
-            }
-        }
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
-    }
-}
-
-struct PrefixedBody {
-    prefix: Bytes,
-    overflow: Bytes,
-    inner: Option<TimedBody>,
-}
-
-impl HttpBody for PrefixedBody {
-    type Data = Bytes;
-    type Error = BoxError;
-
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
-        let this = self.get_mut();
-        if !this.prefix.is_empty() {
-            let chunk = std::mem::take(&mut this.prefix);
-            return Poll::Ready(Some(Ok(Frame::data(chunk))));
-        }
-        if !this.overflow.is_empty() {
-            let chunk = std::mem::take(&mut this.overflow);
-            return Poll::Ready(Some(Ok(Frame::data(chunk))));
-        }
-        match this.inner.as_mut() {
-            Some(inner) => Pin::new(inner).poll_frame(cx),
-            None => Poll::Ready(None),
-        }
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.prefix.is_empty()
-            && self.overflow.is_empty()
-            && self.inner.as_ref().is_none_or(TimedBody::is_end_stream)
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        let prefix = u64::try_from(self.prefix.len()).unwrap_or(u64::MAX);
-        let overflow = u64::try_from(self.overflow.len()).unwrap_or(u64::MAX);
-        let inner = self
-            .inner
-            .as_ref()
-            .map_or_else(|| SizeHint::with_exact(0), TimedBody::size_hint);
-        if let Some(exact) = inner.exact() {
-            return SizeHint::with_exact(prefix.saturating_add(overflow).saturating_add(exact));
-        }
-        let lower = prefix
-            .saturating_add(overflow)
-            .saturating_add(inner.lower());
-        let mut hint = SizeHint::default();
-        hint.set_lower(lower);
-        if let Some(upper) = inner
-            .upper()
-            .and_then(|upper| prefix.checked_add(overflow)?.checked_add(upper))
-        {
-            hint.set_upper(upper);
-        }
-        hint
-    }
-}
-
-fn prefixed_body(
-    prefix: Bytes,
-    overflow: Bytes,
-    incoming: Option<Incoming>,
-    idle: Duration,
-) -> ProxyBody {
-    ProxyBody(BodyKind::Prefixed(PrefixedBody {
-        prefix,
-        overflow,
-        inner: incoming.map(|body| TimedBody::new(body, idle)),
-    }))
-}
-
-fn forward_body(state: &FlowState, incoming: Option<Incoming>, idle: Duration) -> ProxyBody {
-    if let Some(bytes) = state.body_override.clone() {
-        return full_body(bytes);
-    }
-    if state.body_prefix.is_some() || state.body_overflow.is_some() {
-        return prefixed_body(
-            state.body_prefix.clone().unwrap_or_default(),
-            state.body_overflow.clone().unwrap_or_default(),
-            incoming,
-            idle,
+fn metrics_response(app: &App, request: &Request<Incoming>) -> Response<Full<Bytes>> {
+    let method = request.method().as_str();
+    if method != "GET" && method != "HEAD" {
+        return aux_response(
+            405,
+            "text/plain; charset=utf-8",
+            "Method Not Allowed\n",
+            true,
+            "GET, HEAD",
         );
     }
-    match incoming {
-        Some(body) if !body.is_end_stream() => wrap_incoming(body, idle),
-        Some(_) | None => empty_body(),
+    match request.uri().path() {
+        "/healthz" => aux_response(200, "text/plain; charset=utf-8", "ok\n", false, ""),
+        "/metrics" => aux_response(
+            200,
+            "text/plain; version=0.0.4; charset=utf-8",
+            &app.telemetry.metrics_text(),
+            method == "HEAD",
+            "",
+        ),
+        _ => aux_response(
+            404,
+            "text/plain; charset=utf-8",
+            "Not Found\n",
+            method == "HEAD",
+            "",
+        ),
     }
 }
 
-fn full_body(bytes: impl Into<Bytes>) -> ProxyBody {
-    ProxyBody(BodyKind::Full(Full::new(bytes.into())))
-}
-
-fn empty_body() -> ProxyBody {
-    ProxyBody(BodyKind::Empty)
-}
-
-fn wrap_incoming(incoming: Incoming, idle: Duration) -> ProxyBody {
-    ProxyBody(BodyKind::Incoming(TimedBody::new(incoming, idle)))
-}
-
-fn reply_parts(reply: Reply) -> (StatusCode, HeaderMap, String) {
-    let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let mut headers = HeaderMap::new();
-    for (name, value) in reply.headers {
-        if let (Ok(name), Ok(value)) = (
-            HeaderName::from_bytes(name.as_bytes()),
-            HeaderValue::from_str(&value),
-        ) {
-            headers.append(name, value);
-        }
+fn aux_response(
+    status: u16,
+    content_type: &str,
+    body: &str,
+    head: bool,
+    allow: &str,
+) -> Response<Full<Bytes>> {
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut response = Response::builder()
+        .status(status)
+        .header("Content-Type", content_type)
+        .header("Cache-Control", "no-store")
+        .header("X-Content-Type-Options", "nosniff");
+    if !allow.is_empty() {
+        response = response.header("Allow", allow);
     }
-    (status, headers, reply.body)
-}
-
-fn response_with_parts(
-    status: StatusCode,
-    headers: HeaderMap,
-    body: ProxyBody,
-) -> Response<ProxyBody> {
-    let mut response = Response::new(body);
-    *response.status_mut() = status;
-    *response.headers_mut() = headers;
+    let body = if head {
+        Bytes::new()
+    } else {
+        Bytes::from(body.to_owned())
+    };
     response
+        .body(Full::new(body))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
 }
 
-fn reply_response(reply: Reply) -> Response<ProxyBody> {
-    let (status, headers, body) = reply_parts(reply);
-    response_with_parts(status, headers, full_body(body))
-}
-
-fn trickle_response(reply: Reply, stagger: Duration, permit: DelayPermit) -> Response<ProxyBody> {
-    let (status, headers, body) = reply_parts(reply);
-    let trickle = TrickleBody::new(body, stagger, permit);
-    response_with_parts(status, headers, ProxyBody(BodyKind::Trickle(trickle)))
-}
-
-pub fn client_addr(peer: SocketAddr, headers: &HeaderMap, hops: usize) -> IpAddr {
-    if hops == 0 {
-        return normalize_ip(peer.ip());
+fn dashboard_response(app: &App, request: &Request<Incoming>) -> Response<Full<Bytes>> {
+    let method = request.method().as_str();
+    if method != "GET" && method != "HEAD" {
+        return aux_response(
+            405,
+            "text/plain; charset=utf-8",
+            "Method Not Allowed\n",
+            false,
+            "GET, HEAD",
+        );
     }
-    let mut entries: Vec<&str> = Vec::new();
-    for value in headers.get_all("x-forwarded-for") {
-        if let Ok(text) = value.to_str() {
-            for part in text.split(',') {
-                entries.push(part.trim());
-            }
+    let head = method == "HEAD";
+    let (status, content_type, page) = if request.uri().path() == "/" {
+        let html = {
+            let mut ring = lock(&app.catches);
+            ring.render_html(now_ms(), app.retention_days)
+        };
+        (StatusCode::OK, "text/html; charset=utf-8", html)
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            "text/plain; charset=utf-8",
+            "Not Found\n".to_owned(),
+        )
+    };
+    let body = if head { String::new() } else { page.clone() };
+    Response::builder()
+        .status(status)
+        .header("Content-Type", content_type)
+        .header("Content-Length", page.len().to_string())
+        .header("Cache-Control", "no-store")
+        .header("X-Content-Type-Options", "nosniff")
+        .header(
+            "Content-Security-Policy",
+            "default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; script-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+        )
+        .header("Referrer-Policy", "no-referrer")
+        .body(Full::new(Bytes::from(body)))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Ordinary,
+    Bait,
+    GitBait,
+    StopPage,
+    Maze,
+    MazeInvalid,
+    Folder,
+    Dataset,
+    Registry,
+    Hook,
+    Trap(Trap),
+}
+
+impl Route {
+    fn trap_id(self) -> &'static str {
+        match self {
+            Self::Trap(trap) => trap.id(),
+            Self::Maze | Self::Dataset | Self::MazeInvalid => "maze",
+            Self::Folder | Self::Bait => "error-lure",
+            Self::GitBait => "git-config",
+            Self::Registry => "package-registry",
+            Self::Hook => "hook",
+            Self::StopPage => "stop-page",
+            Self::Ordinary => "token-canary",
         }
     }
-    if entries.len() < hops {
-        return normalize_ip(peer.ip());
+
+    fn is_catch(self) -> bool {
+        match self {
+            Self::Trap(trap) => trap.is_catch(),
+            Self::Maze
+            | Self::Dataset
+            | Self::Folder
+            | Self::Registry
+            | Self::Hook
+            | Self::StopPage => true,
+            Self::Ordinary | Self::Bait | Self::GitBait | Self::MazeInvalid => false,
+        }
     }
-    let index = entries.len().saturating_sub(hops);
-    entries
-        .get(index)
-        .copied()
-        .and_then(|candidate| candidate.parse::<IpAddr>().ok())
-        .map_or_else(|| normalize_ip(peer.ip()), normalize_ip)
 }
 
-fn headers_snapshot(headers: &HeaderMap) -> Vec<(String, String)> {
+const CTX_CROSS_SITE: u8 = 1;
+const CTX_AUTHORIZATION: u8 = 2;
+const CTX_WANTS_WS: u8 = 4;
+const CTX_DECOY_HOST: u8 = 8;
+
+struct RequestCtx {
+    client_ip: IpAddr,
+    client_key: String,
+    method: String,
+    path: String,
+    query: String,
+    user_agent: String,
+    base: String,
+    actor: Actor,
+    signals: Vec<&'static str>,
+    fingerprint: Option<String>,
+    last_wave_ms: u64,
+    flags: u8,
+    token_use: TokenUse,
+    scan: ScanResult,
+    now_ms: u64,
+    seq: u64,
+    first_seen_ms: Option<u64>,
+}
+
+impl RequestCtx {
+    fn cross_site(&self) -> bool {
+        self.flags & CTX_CROSS_SITE != 0
+    }
+
+    fn authorization_present(&self) -> bool {
+        self.flags & CTX_AUTHORIZATION != 0
+    }
+
+    fn wants_ws(&self) -> bool {
+        self.flags & CTX_WANTS_WS != 0
+    }
+
+    fn decoy_host(&self) -> bool {
+        self.flags & CTX_DECOY_HOST != 0
+    }
+}
+
+struct EventFields {
+    event: &'static str,
+    status: u16,
+    trap: Option<&'static str>,
+    confidence: Option<&'static str>,
+    progress: Option<String>,
+    token_ids: Vec<String>,
+    extra_signals: Vec<&'static str>,
+    record_catch: bool,
+}
+
+macro_rules! log_event {
+    ($app:expr, $ctx:expr, $event:expr, $status:expr, $trap:expr, $confidence:expr, $progress:expr, $token_ids:expr, $signals:expr, $record:expr $(,)?) => {
+        log_event(
+            $app,
+            $ctx,
+            EventFields {
+                event: $event,
+                status: $status,
+                trap: $trap,
+                confidence: $confidence,
+                progress: $progress,
+                token_ids: $token_ids,
+                extra_signals: ($signals).to_vec(),
+                record_catch: $record,
+            },
+        )
+    };
+}
+
+struct Outcome {
+    response: Response<ProxyBody>,
+    verdict: &'static str,
+}
+
+impl Outcome {
+    fn new(response: Response<ProxyBody>, verdict: &'static str) -> Self {
+        Self { response, verdict }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn header_string(headers: &HeaderMap, name: &str) -> String {
     headers
-        .iter()
-        .map(|(name, value)| {
-            (
-                name.as_str().to_owned(),
-                String::from_utf8_lossy(value.as_bytes()).into_owned(),
-            )
-        })
-        .collect()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_owned()
 }
 
-fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
+fn header_opt(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get(name)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned)
 }
 
-fn has_header(headers: &HeaderMap, name: &str) -> bool {
-    headers.contains_key(name)
-}
-
-const AI_PROTOCOL_HEADERS: [&str; 8] = [
-    "mcp-protocol-version",
-    "x-llms-txt",
-    "anthropic-version",
-    "openai-beta",
-    "openai-organization",
-    "x-stainless-lang",
-    "x-stainless-package-version",
-    "x-agent-purpose",
-];
-
-fn accept_prefers_markdown(value: &str) -> bool {
-    const NEEDLE: &[u8] = b"text/markdown";
-    let bytes = value.as_bytes();
-    bytes.len() >= NEEDLE.len()
-        && bytes
-            .windows(NEEDLE.len())
-            .any(|window| window.eq_ignore_ascii_case(NEEDLE))
-}
-
-fn has_ai_protocol_header(headers: &HeaderMap) -> bool {
-    if headers
-        .get("accept")
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(accept_prefers_markdown)
-    {
-        return true;
-    }
-    AI_PROTOCOL_HEADERS
-        .iter()
-        .any(|name| has_header(headers, name))
-}
-
-fn header_has_token(headers: &HeaderMap, name: &str, token: &str) -> bool {
-    headers.get_all(name).iter().any(|value| {
-        value.to_str().is_ok_and(|text| {
-            text.split(',')
-                .any(|part| part.trim().eq_ignore_ascii_case(token))
-        })
+fn header_size(headers: &HeaderMap) -> usize {
+    headers.iter().fold(0_usize, |total, (name, value)| {
+        total
+            .saturating_add(name.as_str().len())
+            .saturating_add(value.len())
+            .saturating_add(4)
     })
 }
 
-fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
-    let upgrade = headers
-        .get("upgrade")
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case("websocket"));
-    upgrade && header_has_token(headers, "connection", "upgrade")
+fn websocket_upgrade(headers: &HeaderMap) -> bool {
+    let upgrade = header_string(headers, "upgrade");
+    let connection = headers
+        .get_all("connection")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .collect::<Vec<_>>()
+        .join(",");
+    upgrade.eq_ignore_ascii_case("websocket")
+        && connection
+            .split(',')
+            .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
 }
 
-fn allow_token_matches(config: &Config, headers: &HeaderMap) -> bool {
-    let Some(expected) = config.allow_token.as_deref() else {
-        return false;
-    };
-    let expected = expected.as_bytes();
-    if let Some(value) = headers.get("x-allow-token").and_then(|v| v.to_str().ok())
-        && secret::constant_time_eq(value.trim().as_bytes(), expected)
-    {
-        return true;
+fn resolve_client(peer: IpAddr, headers: &HeaderMap, hops: usize) -> IpAddr {
+    let normalize = |ip: IpAddr| crate::config::normalize_ip(ip);
+    if hops == 0 {
+        return normalize(peer);
     }
-    if let Some(value) = headers.get("authorization").and_then(|v| v.to_str().ok())
-        && let Some(token) = value
-            .strip_prefix("Bearer ")
-            .or_else(|| value.strip_prefix("bearer "))
-        && secret::constant_time_eq(token.trim().as_bytes(), expected)
-    {
-        return true;
-    }
-    false
-}
-
-fn suspicious_method(method: &str) -> bool {
-    matches!(
-        method.to_ascii_uppercase().as_str(),
-        "PROPFIND" | "TRACE" | "TRACK" | "DEBUG" | "CONNECT"
-    )
-}
-
-fn connection_tokens(headers: &HeaderMap) -> Vec<HeaderName> {
-    let mut tokens = Vec::new();
-    for value in headers.get_all("connection") {
+    let mut addresses = Vec::new();
+    for value in &headers.get_all("x-forwarded-for") {
         if let Ok(text) = value.to_str() {
             for part in text.split(',') {
-                let trimmed = part.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Ok(name) = HeaderName::from_bytes(trimmed.as_bytes())
-                    && !is_hop_by_hop(&name)
-                    && !tokens.contains(&name)
-                {
-                    tokens.push(name);
+                if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                    addresses.push(ip);
                 }
             }
         }
     }
-    tokens
+    if addresses.is_empty() {
+        return normalize(peer);
+    }
+    let index = addresses.len().saturating_sub(hops);
+    addresses
+        .get(index)
+        .copied()
+        .map_or_else(|| normalize(peer), normalize)
 }
 
-fn is_hop_by_hop(name: &HeaderName) -> bool {
-    matches!(
-        name.as_str(),
-        "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "proxy-connection"
-            | "http2-settings"
-            | "te"
-            | "trailer"
-            | "transfer-encoding"
-            | "upgrade"
-    )
-}
-
-fn remove_hop_by_hop(headers: &mut HeaderMap, nominated: &[HeaderName]) {
-    for name in [
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "proxy-connection",
-        "http2-settings",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-    ] {
-        headers.remove(name);
-    }
-    for name in nominated {
-        headers.remove(name);
-    }
-}
-
-fn sanitize_request_headers(
-    mut headers: HeaderMap,
-    websocket: bool,
-    peer: IpAddr,
-    host: Option<&str>,
-) -> HeaderMap {
-    let nominated = connection_tokens(&headers);
-    remove_hop_by_hop(&mut headers, &nominated);
-    headers.remove("x-forwarded-proto");
-    headers.remove("x-forwarded-host");
-    let mut combined = String::with_capacity(32);
-    if let Some(existing) = headers
-        .get("x-forwarded-for")
-        .and_then(|value| value.to_str().ok())
-        && !existing.trim().is_empty()
-    {
-        combined.push_str(existing);
-        combined.push_str(", ");
-    }
-    let _ = write!(&mut combined, "{peer}");
-    if let Ok(value) = HeaderValue::from_maybe_shared(Bytes::from(combined)) {
-        headers.insert("x-forwarded-for", value);
-    }
-    headers.insert("x-forwarded-proto", HeaderValue::from_static("http"));
-    if let Some(host) = host {
-        let value = headers
-            .get("host")
-            .filter(|value| value.to_str().ok() == Some(host))
-            .cloned()
-            .or_else(|| HeaderValue::from_str(host).ok());
-        if let Some(value) = value {
-            headers.insert("x-forwarded-host", value);
-        }
-    }
-    if websocket {
-        headers.insert("connection", HeaderValue::from_static("Upgrade"));
-        headers.insert("upgrade", HeaderValue::from_static("websocket"));
-    }
-    headers
-}
-
-fn sanitize_response_headers(headers: &mut HeaderMap) {
-    let nominated = connection_tokens(headers);
-    remove_hop_by_hop(headers, &nominated);
-}
-
-fn upstream_uri(authority: &str, path_and_query: &str) -> Option<Uri> {
-    Uri::builder()
-        .scheme("http")
-        .authority(authority)
-        .path_and_query(path_and_query)
-        .build()
-        .ok()
-}
-
-struct RequestMeta {
-    client: IpAddr,
-    client_str: OnceLock<String>,
-    method: Method,
-    path: String,
-    query: Option<String>,
-    host: Option<HeaderValue>,
-    user_agent: Option<HeaderValue>,
-    sec_fetch_site: Option<HeaderValue>,
-    scanner_agent: bool,
-    ai_protocol: bool,
-    headers: Vec<(String, String)>,
-    actor: ActorClass,
-    seq: u64,
-    client_requests: u64,
-    first_seen_secs: Option<u64>,
-}
-
-impl RequestMeta {
-    fn client_str(&self) -> &str {
-        self.client_str
-            .get_or_init(|| self.client.to_string())
-            .as_str()
-    }
-
-    fn host(&self) -> Option<&str> {
-        self.host.as_ref().and_then(|value| value.to_str().ok())
-    }
-
-    fn user_agent(&self) -> Option<&str> {
-        self.user_agent
-            .as_ref()
-            .and_then(|value| value.to_str().ok())
-    }
-
-    fn sec_fetch_site(&self) -> Option<&str> {
-        self.sec_fetch_site
-            .as_ref()
-            .and_then(|value| value.to_str().ok())
-    }
-}
-
-struct FlowState {
-    allowed: bool,
-    flagged: bool,
-    trap: Option<Trap>,
-    route_status: RouteStatus,
-    signals: Vec<&'static str>,
-    body_text: String,
-    body_override: Option<Bytes>,
-    body_prefix: Option<Bytes>,
-    body_overflow: Option<Bytes>,
-    replay_ids: Vec<String>,
-    decision: Decision,
-}
-
-impl FlowState {
-    fn new() -> Self {
-        Self {
-            allowed: false,
-            flagged: false,
-            trap: None,
-            route_status: RouteStatus::Untracked,
-            signals: Vec::new(),
-            body_text: String::new(),
-            body_override: None,
-            body_prefix: None,
-            body_overflow: None,
-            replay_ids: Vec::new(),
-            decision: Decision {
-                action: Action::Forward,
-                decoy_on_not_found: None,
-                breadcrumbs: false,
-            },
-        }
-    }
-}
-
-struct ConnectionParams {
-    peer: IpAddr,
-    method: Method,
-    uri: Uri,
-}
-
-struct ForwardInput {
-    headers: HeaderMap,
-    incoming: Option<Incoming>,
-    websocket: bool,
-    client_upgrade: Option<hyper::upgrade::OnUpgrade>,
-    now: Instant,
-}
-
-fn emit_probe(meta: &RequestMeta, signals: &[&'static str], status: Option<u16>, confidence: u8) {
-    let mut event = Event::new(EventKind::Probe)
-        .http(meta.method.as_str(), &meta.path, status, meta.user_agent())
-        .client(meta.client_str())
-        .signals(signals)
-        .confidence(confidence)
-        .actor(meta.actor);
-    if let Some(secs) = meta.first_seen_secs {
-        event = event.first_seen(secs);
-    }
-    telemetry::emit(&event);
-}
-
-fn flag_client(runtime: &Runtime, meta: &RequestMeta, state: &mut FlowState, now: Instant) -> bool {
-    if state.flagged {
-        return false;
-    }
-    if !verdict::can_flag(&runtime.config, meta.client, meta.sec_fetch_site()) {
-        return false;
-    }
-    runtime.detection().flag(meta.client, meta.actor, now);
-    state.flagged = true;
-    true
-}
-
-fn scan_confusion_and_secrets(
-    runtime: &Runtime,
-    meta: &RequestMeta,
-    headers: &HeaderMap,
-    state: &mut FlowState,
-    now: Instant,
-) {
-    if state.allowed {
-        return;
-    }
-    let path_query = meta.query.as_deref();
-    let mut ids = secret::scan_header_map(&runtime.key, headers, &meta.path, path_query);
-    if !state.body_text.is_empty() {
-        for id in secret::scan(&runtime.key, &state.body_text) {
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
-        }
-    }
-    let replay = !ids.is_empty();
-    state.replay_ids = ids;
-    if replay {
-        let mut event = Event::new(EventKind::SecretReplay)
-            .http(meta.method.as_str(), &meta.path, None, meta.user_agent())
-            .client(meta.client_str())
-            .token_ids(state.replay_ids.clone())
-            .signal("secret_replay")
-            .confidence(100)
-            .actor(meta.actor);
-        if let Some(trap) = state.trap {
-            event = event.trap(trap);
-        }
-        if let Some(secs) = meta.first_seen_secs {
-            event = event.first_seen(secs);
-        }
-        telemetry::emit(&event);
-        runtime.metrics.inc_replay();
-        runtime.metrics.inc_interaction(state.trap);
-        let _ = flag_client(runtime, meta, state, now);
-    }
-    if !state.signals.is_empty() {
-        emit_probe(meta, &state.signals, None, 60);
-        let crossed = {
-            let mut detection = runtime.detection();
-            detection.record_wave(
-                meta.client,
-                now,
-                runtime.config.wave_threshold,
-                runtime.config.wave_window,
-            )
-        };
-        if crossed && flag_client(runtime, meta, state, now) {
-            runtime.metrics.inc_wave();
-            let mut event = Event::new(EventKind::Wave)
-                .http(meta.method.as_str(), &meta.path, None, meta.user_agent())
-                .client(meta.client_str())
-                .signal("wave")
-                .actor(meta.actor)
-                .confidence(70);
-            if let Some(secs) = meta.first_seen_secs {
-                event = event.first_seen(secs);
-            }
-            telemetry::emit(&event);
-        }
-    }
-}
-
-fn check_sequences(runtime: &Runtime, meta: &RequestMeta, now: Instant) {
-    if runtime.config.sequences.is_empty() || meta.sec_fetch_site() == Some("cross-site") {
-        return;
-    }
-    let matched = runtime.detection().check_sequences(
-        meta.client,
-        &meta.path,
-        &runtime.config.sequences,
-        now,
+fn build_ctx(app: &App, peer: IpAddr, parts: &Parts, wants_ws: bool) -> RequestCtx {
+    let now = now_ms();
+    let path = parts.uri.path().to_owned();
+    let query = parts.uri.query().unwrap_or("").to_owned();
+    let user_agent = header_string(&parts.headers, "user-agent");
+    let host = actions::valid_host(&header_string(&parts.headers, "host"));
+    let base = actions::public_base(app.config.public_url.as_deref(), host.as_deref());
+    let client_ip = resolve_client(peer, &parts.headers, app.config.trusted_proxy_hops);
+    let sec_ch_ua = header_opt(&parts.headers, "sec-ch-ua");
+    let sec_fetch_site = header_opt(&parts.headers, "sec-fetch-site");
+    let sec_fetch_mode = header_opt(&parts.headers, "sec-fetch-mode");
+    let actor = classify_actor(
+        &user_agent,
+        sec_ch_ua.as_deref(),
+        sec_fetch_site.as_deref(),
+        sec_fetch_mode.as_deref(),
     );
-    for pair in matched {
-        runtime.metrics.inc_sequence();
-        let mut event = Event::new(EventKind::Sequence)
-            .http(meta.method.as_str(), &meta.path, None, meta.user_agent())
-            .client(meta.client_str())
-            .signal("sequence")
-            .detail(pair)
-            .actor(meta.actor)
-            .confidence(65);
-        if let Some(secs) = meta.first_seen_secs {
-            event = event.first_seen(secs);
-        }
-        telemetry::emit(&event);
+    let method = parts.method.as_str().to_owned();
+    let signals = probe_signals(&method, &path, &query, &user_agent);
+    let cross_site =
+        header_string(&parts.headers, "sec-fetch-site").eq_ignore_ascii_case("cross-site");
+    let authorization_present = header_opt(&parts.headers, "authorization").is_some();
+    let first_seen_ms = lock(&app.flags)
+        .get(client_ip, now)
+        .map(|flag| flag.first_seen_ms);
+    let decoy_host = actions::is_decoy_host(host.as_deref(), &app.config.decoy_hosts);
+    let mut flags = 0_u8;
+    if cross_site {
+        flags |= CTX_CROSS_SITE;
     }
-}
-
-fn check_form_proof(
-    runtime: &Runtime,
-    meta: &RequestMeta,
-    headers: &HeaderMap,
-    state: &mut FlowState,
-    now: Instant,
-) {
-    if runtime.config.protected_writes.is_empty()
-        || !verdict::path_matches(&runtime.config.protected_writes, &meta.path)
-        || !verdict::is_unsafe_method(meta.method.as_str())
-    {
-        return;
+    if authorization_present {
+        flags |= CTX_AUTHORIZATION;
     }
-    let expected = secret::sign(&runtime.key, "form-proof", meta.client_str()).unwrap_or_default();
-    let has_proof = check_cookie(headers, "session_proof", &expected);
-    if !has_proof {
-        state.signals.push("form_proof_missing");
-        let event = Event::new(EventKind::FormProofMissing)
-            .http(meta.method.as_str(), &meta.path, None, meta.user_agent())
-            .client(meta.client_str())
-            .signal("form_proof_missing")
-            .actor(meta.actor)
-            .confidence(60);
-        telemetry::emit(&event);
-        let _ = flag_client(runtime, meta, state, now);
+    if wants_ws {
+        flags |= CTX_WANTS_WS;
     }
-}
-
-fn check_cookie(headers: &HeaderMap, name: &str, value: &str) -> bool {
-    headers.get_all("cookie").iter().any(|cookie| {
-        cookie.to_str().is_ok_and(|text| {
-            text.split(';').any(|part| {
-                let Some((key, val)) = part.trim().split_once('=') else {
-                    return false;
-                };
-                key.trim() == name
-                    && secret::constant_time_eq(val.trim().as_bytes(), value.as_bytes())
-            })
-        })
-    })
-}
-
-fn check_fingerprint(runtime: &Runtime, meta: &RequestMeta, headers: &HeaderMap, now: Instant) {
-    let Some(name) = runtime.config.ja4_header.as_deref() else {
-        return;
-    };
-    if runtime.config.trusted_proxy_hops == 0 {
-        return;
+    if decoy_host {
+        flags |= CTX_DECOY_HOST;
     }
-    let Some(value) = header_str(headers, name) else {
-        return;
-    };
-    let truncated: String = value.chars().take(128).collect();
-    let crossed = {
-        let mut detection = runtime.detection();
-        detection.record_fingerprint(&truncated, meta.client, now, runtime.config.wave_window)
-    };
-    if crossed {
-        runtime.metrics.inc_breadth();
-        let mut event = Event::new(EventKind::Breadth)
-            .http(meta.method.as_str(), &meta.path, None, meta.user_agent())
-            .client(meta.client_str())
-            .signal("breadth")
-            .detail(truncated)
-            .actor(meta.actor)
-            .confidence(60);
-        if let Some(secs) = meta.first_seen_secs {
-            event = event.first_seen(secs);
-        }
-        telemetry::emit(&event);
+    let fingerprint = app
+        .config
+        .ja4_header
+        .as_deref()
+        .and_then(|name| header_opt(&parts.headers, name))
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .map(|value| value.chars().take(128).collect());
+    let seq = app
+        .request_seq
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    RequestCtx {
+        client_ip,
+        client_key: client_ip.to_string(),
+        method,
+        path,
+        query,
+        user_agent,
+        base,
+        actor,
+        signals,
+        fingerprint,
+        last_wave_ms: 0,
+        flags,
+        token_use: TokenUse::None,
+        scan: ScanResult::default(),
+        now_ms: now,
+        seq,
+        first_seen_ms,
     }
-}
-
-async fn handle_request(
-    runtime: Arc<Runtime>,
-    peer: SocketAddr,
-    req: Request<Incoming>,
-    tunnel_tx: TunnelSender,
-) -> Result<Response<ProxyBody>, Infallible> {
-    Ok(handle(runtime, peer, req, &tunnel_tx).await)
-}
-
-async fn prepare_flow(
-    runtime: &Runtime,
-    base: &Base,
-    original_headers: &HeaderMap,
-    mut incoming: Option<Incoming>,
-    now: Instant,
-) -> (FlowState, Option<Incoming>, BodyProblem) {
-    let mut state = FlowState::new();
-    state.allowed = base.allowed;
-    state.flagged = base.flagged;
-    state.trap = base.trap;
-    state.route_status = base.route_status;
-    if !base.allowed {
-        populate_signals(&base.meta, base.trap, &mut state.signals);
-    }
-    let mut body_problem = BodyProblem::None;
-    if !base.allowed
-        && base.trap.is_some()
-        && runtime.config.mode != Mode::Report
-        && let Some(body) = incoming.take()
-    {
-        body_problem =
-            match read_body_bounded(body, MAX_TRAP_BODY, runtime.config.idle_timeout).await {
-                BodyRead::Complete(bytes) => {
-                    state.body_text = String::from_utf8_lossy(&bytes).into_owned();
-                    state.body_override = Some(bytes);
-                    BodyProblem::None
-                }
-                BodyRead::TooLarge {
-                    prefix,
-                    overflow,
-                    rest,
-                } => {
-                    state.body_prefix = (!prefix.is_empty()).then_some(prefix);
-                    state.body_overflow = (!overflow.is_empty()).then_some(overflow);
-                    incoming = Some(rest);
-                    BodyProblem::None
-                }
-                BodyRead::TimedOut => BodyProblem::TimedOut,
-                BodyRead::Failed => BodyProblem::Failed,
-            };
-    }
-    if !base.allowed {
-        if !runtime.config.protected_writes.is_empty() {
-            check_form_proof(runtime, &base.meta, original_headers, &mut state, now);
-        }
-        check_sequences(runtime, &base.meta, now);
-        check_fingerprint(runtime, &base.meta, original_headers, now);
-        if base.decoy_host {
-            let _ = flag_client(runtime, &base.meta, &mut state, now);
-        }
-        scan_confusion_and_secrets(runtime, &base.meta, original_headers, &mut state, now);
-    }
-    state.decision = decide_for(
-        runtime,
-        &base.meta,
-        &state,
-        base.stored_class,
-        base.decoy_host,
-    );
-    let replay_local = runtime.config.aggressiveness != Aggressiveness::Safe
-        || state.trap.is_some() && under(&base.meta.path, &runtime.config.prefix);
-    if !state.replay_ids.is_empty()
-        && runtime.config.mode == Mode::Decoy
-        && state.decision.action == Action::Forward
-        && !state.allowed
-        && replay_local
-    {
-        state.decision.action = Action::Local(state.trap.unwrap_or(Trap::Fallback));
-        state.decision.decoy_on_not_found = None;
-    }
-    (state, incoming, body_problem)
-}
-
-struct Base {
-    meta: RequestMeta,
-    allowed: bool,
-    trap: Option<Trap>,
-    route_status: RouteStatus,
-    decoy_host: bool,
-    stored_class: Option<ActorClass>,
-    flagged: bool,
 }
 
 fn request_headers_valid(req: &Request<Incoming>) -> bool {
@@ -1215,7 +1102,8 @@ fn request_headers_valid(req: &Request<Incoming>) -> bool {
     if host_count > 1 {
         return false;
     }
-    if req.version() == Version::HTTP_11 && host_count == 0 && req.uri().authority().is_none() {
+    if req.version() == http::Version::HTTP_11 && host_count == 0 && req.uri().authority().is_none()
+    {
         return false;
     }
     let lengths = req.headers().get_all("content-length").iter().count();
@@ -1223,571 +1111,146 @@ fn request_headers_valid(req: &Request<Incoming>) -> bool {
     !(lengths > 1 || (lengths > 0 && has_encoding))
 }
 
-async fn handle(
-    runtime: Arc<Runtime>,
-    peer: SocketAddr,
-    mut req: Request<Incoming>,
-    tunnel_tx: &TunnelSender,
-) -> Response<ProxyBody> {
-    if req.method() == Method::CONNECT {
-        return reply_response(Reply::text(405, "method not allowed\n"));
-    }
-    if !request_headers_valid(&req) {
-        return reply_response(Reply::text(400, "Bad Request\n"));
-    }
-    let now = Instant::now();
-    let seq = runtime.next_seq();
-    let websocket = is_websocket_upgrade(req.headers());
-    let mut base = inspect_request(&runtime, peer, &req, req.method(), seq, now);
-    let client_upgrade = if websocket {
-        Some(hyper::upgrade::on(&mut req))
-    } else {
-        None
-    };
-    let (parts, body) = req.into_parts();
-    let original_headers = parts.headers;
-    let method = parts.method;
-    let uri = parts.uri;
-    let (mut state, incoming, body_problem) =
-        prepare_flow(&runtime, &base, &original_headers, Some(body), now).await;
-    let needs_headers = matches!(state.decision.action, Action::Local(_))
-        || (matches!(state.decision.action, Action::Forward)
-            && (state.trap.is_some()
-                || state.decision.decoy_on_not_found.is_some()
-                || !state.signals.is_empty()))
-        || !matches!(body_problem, BodyProblem::None);
-    if needs_headers {
-        base.meta.headers = headers_snapshot(&original_headers);
-    }
-    match body_problem {
-        BodyProblem::TimedOut => {
-            return reply_response(Reply::text(408, "Request Timeout\n"));
-        }
-        BodyProblem::Failed => {
-            return reply_response(Reply::text(400, "Bad Request\n"));
-        }
-        BodyProblem::None => {}
-    }
-    let conn = ConnectionParams {
-        peer: peer.ip(),
-        method,
-        uri,
-    };
-    match state.decision.action {
-        Action::Block => block_response(&runtime, &base.meta),
-        Action::ShadowWrite => shadow_write(&runtime, &base.meta),
-        Action::Shadow => {
-            forward_shadow(
-                &conn,
-                &original_headers,
-                &runtime,
-                &base.meta,
-                &state,
-                incoming,
-            )
-            .await
-        }
-        Action::Local(trap) => {
-            runtime.metrics.inc_local();
-            serve_local(&runtime, &base.meta, &mut state, trap, now).await
-        }
-        Action::Forward => {
-            let input = ForwardInput {
-                headers: original_headers,
-                incoming,
-                websocket,
-                client_upgrade,
-                now,
-            };
-            forward_real(&conn, input, &runtime, &base.meta, &mut state, tunnel_tx).await
-        }
-    }
+enum BodyCapture {
+    Complete(Bytes),
+    Prefixed {
+        prefix: Bytes,
+        overflow: Bytes,
+        rest: Option<Incoming>,
+    },
+    TimedOut,
+    Failed,
 }
 
-fn inspect_request(
-    runtime: &Runtime,
-    peer: SocketAddr,
-    req: &Request<Incoming>,
-    method: &Method,
-    seq: u64,
-    now: Instant,
-) -> Base {
-    let user_agent = req
-        .headers()
-        .get("user-agent")
-        .filter(|value| value.to_str().is_ok())
-        .cloned();
-    let user_agent_text = user_agent.as_ref().and_then(|value| value.to_str().ok());
-    let host = req
-        .headers()
-        .get("host")
-        .filter(|value| value.to_str().is_ok())
-        .cloned()
-        .or_else(|| {
-            req.uri()
-                .authority()
-                .and_then(|authority| HeaderValue::from_str(authority.as_str()).ok())
-        });
-    let host_text = host.as_ref().and_then(|value| value.to_str().ok());
-    let sec_fetch_site = req
-        .headers()
-        .get("sec-fetch-site")
-        .filter(|value| value.to_str().is_ok())
-        .cloned();
-    let path = req.uri().path().to_owned();
-    let query = req.uri().query().map(str::to_owned);
-    let client = client_addr(peer, req.headers(), runtime.config.trusted_proxy_hops);
-    let allowed = verdict::is_allowed(
-        &runtime.config,
-        client,
-        &path,
-        allow_token_matches(&runtime.config, req.headers()),
-    );
-    let route_status = runtime.route_status(&path);
-    let trap = if route_status == RouteStatus::Owned {
-        None
-    } else {
-        verdict::match_trap_for_aggressiveness(&runtime.config, &path)
-    };
-    let decoy_host = verdict::is_decoy_host(&runtime.config, host_text);
-    let observation = if allowed {
-        None
-    } else {
-        let mut detection = runtime.detection();
-        Some(detection.observe(client, now))
-    };
-    let cadence = observation.as_ref().is_some_and(|entry| entry.cadence);
-    let flagged = observation.as_ref().is_some_and(|entry| entry.flagged);
-    let stored_class = observation.as_ref().and_then(|entry| entry.class);
-    let client_requests = observation.as_ref().map_or(0, |entry| entry.requests);
-    let first_seen_secs = observation
-        .as_ref()
-        .and_then(|entry| entry.first_seen)
-        .map(|first| {
-            let elapsed = now.saturating_duration_since(first).as_secs();
-            telemetry::now_secs().saturating_sub(elapsed)
-        });
-    let scanner_agent = !allowed && crate::flags::suspicious_user_agent(user_agent_text);
-    let ai_protocol = has_ai_protocol_header(req.headers());
-    let actor = classify_actor(
-        user_agent_text,
-        allowed,
-        scanner_agent,
-        actor_hints(req.headers(), cadence, trap, ai_protocol),
-    );
-    if !allowed {
-        runtime.metrics.inc_actor(actor);
-    }
-    let meta = RequestMeta {
-        client,
-        client_str: OnceLock::new(),
-        method: method.clone(),
-        path,
-        query,
-        host,
-        user_agent,
-        sec_fetch_site,
-        scanner_agent,
-        ai_protocol,
-        headers: Vec::new(),
-        actor,
-        seq,
-        client_requests,
-        first_seen_secs,
-    };
-    Base {
-        meta,
-        allowed,
-        trap,
-        route_status,
-        decoy_host,
-        stored_class,
-        flagged,
-    }
-}
-
-fn actor_hints(
-    headers: &HeaderMap,
-    cadence: bool,
-    trap: Option<Trap>,
-    ai_protocol: bool,
-) -> crate::flags::Hints {
-    let mut hints = crate::flags::Hints::default();
-    if has_header(headers, "sec-ch-ua") {
-        hints = hints.browser_hints();
-    }
-    if ai_protocol {
-        hints = hints.agent_protocol();
-    }
-    if ["sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest"]
-        .iter()
-        .any(|name| has_header(headers, name))
-    {
-        hints = hints.fetch_metadata();
-    }
-    if cadence {
-        hints = hints.cadence();
-    }
-    if verdict::actor_was_agent_trap(trap) {
-        hints = hints.agent_trap();
-    }
-    hints
-}
-
-fn classify_actor(
-    user_agent: Option<&str>,
-    allowed: bool,
-    scanner_agent: bool,
-    hints: crate::flags::Hints,
-) -> ActorClass {
-    if allowed {
-        return ActorClass::Unknown;
-    }
-    crate::flags::classify_with_suspicious(user_agent, hints, scanner_agent)
-}
-
-fn populate_signals(meta: &RequestMeta, trap: Option<Trap>, signals: &mut Vec<&'static str>) {
-    if trap.is_some() {
-        signals.push("trap_path");
-        if meta.ai_protocol {
-            signals.push("ai_protocol");
-        }
-    }
-    if suspicious_method(meta.method.as_str()) {
-        signals.push("unusual_method");
-    }
-    let joined: Cow<'_, str> = match meta.query.as_deref() {
-        Some(query) if !query.is_empty() => Cow::Owned(format!("{} {}", meta.path, query)),
-        _ => Cow::Borrowed(meta.path.as_str()),
-    };
-    if verdict::is_injection(&joined) {
-        signals.push("sql_injection");
-    }
-    if verdict::is_traversal(&joined) {
-        signals.push("path_traversal");
-    }
-    let metadata_target = verdict::is_metadata_target(&joined)
-        || meta.host().is_some_and(verdict::is_metadata_target);
-    if metadata_target {
-        signals.push("cloud_metadata");
-    }
-    if meta.scanner_agent {
-        signals.push("scanner_agent");
-    }
-}
-
-fn decide_for(
-    runtime: &Runtime,
-    meta: &RequestMeta,
-    state: &FlowState,
-    stored_class: Option<ActorClass>,
-    decoy_host: bool,
-) -> Decision {
-    let flagged_class = if state.flagged {
-        Some(stored_class.unwrap_or(meta.actor))
-    } else {
-        None
-    };
-    let verdict_ctx = VerdictContext {
-        config: &runtime.config,
-        client_ip: meta.client,
-        method: meta.method.as_str(),
-        path: &meta.path,
-        sec_fetch_site: meta.sec_fetch_site(),
-        flagged: state.flagged,
-        flagged_class,
-        allowed: state.allowed,
-        trap: state.trap,
-        route_status: state.route_status,
-        decoy_host,
-    };
-    verdict::decide(&verdict_ctx)
-}
-
-fn block_response(runtime: &Runtime, meta: &RequestMeta) -> Response<ProxyBody> {
-    let mut event = Event::new(EventKind::Blocked)
-        .http(
-            meta.method.as_str(),
-            &meta.path,
-            Some(403),
-            meta.user_agent(),
-        )
-        .client(meta.client_str())
-        .signal("blocked")
-        .actor(meta.actor)
-        .confidence(80);
-    if let Some(secs) = meta.first_seen_secs {
-        event = event.first_seen(secs);
-    }
-    telemetry::emit(&event);
-    runtime.metrics.inc_blocked();
-    reply_response(Reply::text(403, "Forbidden\n"))
-}
-
-async fn serve_local(
-    runtime: &Runtime,
-    meta: &RequestMeta,
-    state: &mut FlowState,
-    trap: Trap,
-    now: Instant,
-) -> Response<ProxyBody> {
-    let view = RequestView {
-        key: &runtime.key,
-        config: &runtime.config,
-        client: meta.client_str(),
-        host: meta.host(),
-        method: meta.method.as_str(),
-        path: &meta.path,
-        query: meta.query.as_deref(),
-        body: &state.body_text,
-        headers: &meta.headers,
-        flagged: state.flagged,
-        actor: meta.actor,
-        request_seq: meta.seq,
-        client_requests: meta.client_requests,
-    };
-    let output = render::render(&view, trap);
-    if let Some(depth) = output.maze_depth {
-        let deep = {
-            let mut detection = runtime.detection();
-            detection.record_maze_depth(meta.client, depth, now)
-        };
-        if deep {
-            let before = state.flagged;
-            let _ = flag_client(runtime, meta, state, now);
-            if !before && state.flagged {
-                let event = Event::new(EventKind::MazeDepth)
-                    .http(
-                        meta.method.as_str(),
-                        &meta.path,
-                        Some(200),
-                        meta.user_agent(),
-                    )
-                    .trap(Trap::Maze)
-                    .client(meta.client_str())
-                    .signal("maze_depth")
-                    .actor(meta.actor)
-                    .confidence(75);
-                telemetry::emit(&event);
+async fn capture_body(mut incoming: Incoming, limit: usize, idle: Duration) -> BodyCapture {
+    let mut collected: Vec<u8> = Vec::new();
+    loop {
+        match tokio::time::timeout(idle, incoming.frame()).await {
+            Err(_) => return BodyCapture::TimedOut,
+            Ok(None) => return BodyCapture::Complete(Bytes::from(collected)),
+            Ok(Some(Err(_))) => return BodyCapture::Failed,
+            Ok(Some(Ok(frame))) => {
+                let Ok(data) = frame.into_data() else {
+                    continue;
+                };
+                if data.is_empty() {
+                    continue;
+                }
+                let room = limit.saturating_sub(collected.len());
+                if data.len() <= room {
+                    collected.extend_from_slice(&data);
+                    continue;
+                }
+                let (head, tail) = data.split_at(room);
+                collected.extend_from_slice(head);
+                let overflow = Bytes::copy_from_slice(tail);
+                let rest = (!incoming.is_end_stream()).then_some(incoming);
+                return BodyCapture::Prefixed {
+                    prefix: Bytes::from(collected),
+                    overflow,
+                    rest,
+                };
             }
         }
     }
-    let mut reply = output.reply;
-    runtime.apply_security_headers(&mut reply);
-    let trickle = if runtime.config.mode == Mode::Report {
-        None
-    } else {
-        let jitter = runtime.jitter(meta.client_str(), &meta.path, meta.seq);
-        tokio::time::sleep(jitter).await;
-        maze_tarpit(runtime, meta, &reply, output.trap, output.maze_depth).await
-    };
-    let mut event = Event::new(EventKind::TrapHit)
-        .http(
-            meta.method.as_str(),
-            &meta.path,
-            Some(reply.status),
-            meta.user_agent(),
-        )
-        .trap(output.trap)
-        .token_ids(output.token_ids)
-        .client(meta.client_str())
-        .confidence(70)
-        .actor(meta.actor);
-    if !state.signals.is_empty() {
-        event = event.signals(&state.signals);
-    }
-    if let Some(secs) = meta.first_seen_secs {
-        event = event.first_seen(secs);
-    }
-    telemetry::emit(&event);
-    runtime.metrics.inc_decoy_family(output.trap);
-    match trickle {
-        Some((permit, stagger)) => trickle_response(reply, stagger, permit),
-        None => reply_response(reply),
-    }
 }
 
-async fn maze_tarpit(
-    runtime: &Runtime,
-    meta: &RequestMeta,
-    reply: &Reply,
-    trap: Trap,
-    maze_depth: Option<u8>,
-) -> Option<(DelayPermit, Duration)> {
-    if trap != Trap::Maze {
-        return None;
-    }
-    let tarpit = runtime.config.tarpit?;
-    let depth = u64::from(maze_depth.unwrap_or(1));
-    let tarpit_ms = u64::try_from(tarpit.as_millis()).unwrap_or(1).max(1);
-    let ramped = tarpit_ms
-        .saturating_mul(depth)
-        .checked_div(TARPIT_RAMP_DEPTH)
-        .unwrap_or(0)
-        .clamp(1, tarpit_ms);
-    let permit = runtime.try_delay()?;
-    tokio::time::sleep(Duration::from_millis(ramped)).await;
-    runtime.metrics.inc_delayed();
-    let mut event = Event::new(EventKind::Delayed)
-        .http(
-            meta.method.as_str(),
-            &meta.path,
-            Some(reply.status),
-            meta.user_agent(),
-        )
-        .trap(Trap::Maze)
-        .client(meta.client_str())
-        .actor(meta.actor)
-        .confidence(50);
-    if let Some(secs) = meta.first_seen_secs {
-        event = event.first_seen(secs);
-    }
-    telemetry::emit(&event);
-    if reply.status == 200 && !reply.body.is_empty() {
-        let stagger = ramped.checked_div(4).unwrap_or(0).max(1);
-        Some((permit, Duration::from_millis(stagger)))
-    } else {
-        None
-    }
-}
-
-fn shadow_write(runtime: &Runtime, meta: &RequestMeta) -> Response<ProxyBody> {
-    let confirmation = crate::maze::derive_hex(
-        &runtime.key,
-        "shadow-write",
-        &format!("{}:{}", meta.client_str(), meta.seq),
-        16,
-    );
-    runtime.metrics.inc_shadow_write();
-    runtime.metrics.inc_shadowed_write();
-    let event = Event::new(EventKind::ShadowWrite)
-        .http(
-            meta.method.as_str(),
-            &meta.path,
-            Some(201),
-            meta.user_agent(),
-        )
-        .client(meta.client_str())
-        .signal("shadow_write")
-        .actor(meta.actor)
-        .confidence(80);
-    telemetry::emit(&event);
-    let body = format!("{{\"status\":\"accepted\",\"id\":\"{confirmation}\",\"recorded\":true}}\n");
-    reply_response(Reply::json(201, body))
-}
-
-async fn forward_shadow(
-    conn: &ConnectionParams,
-    original: &HeaderMap,
-    runtime: &Runtime,
-    meta: &RequestMeta,
-    state: &FlowState,
-    incoming: Option<Incoming>,
-) -> Response<ProxyBody> {
-    let Some(shadow) = runtime.config.shadow_upstream.clone() else {
-        return bad_gateway();
-    };
-    runtime.metrics.inc_shadow();
-    let event = Event::new(EventKind::Shadowed)
-        .http(meta.method.as_str(), &meta.path, None, meta.user_agent())
-        .client(meta.client_str())
-        .signal("shadow")
-        .actor(meta.actor)
-        .confidence(90);
-    telemetry::emit(&event);
-    let headers = sanitize_request_headers(original.clone(), false, conn.peer, meta.host());
-    let path_and_query = conn.uri.path_and_query().map_or("/", |pq| pq.as_str());
-    let Some(uri) = upstream_uri(&shadow, path_and_query) else {
-        return bad_gateway();
-    };
-    let body = forward_body(state, incoming, runtime.config.idle_timeout);
-    match send_upstream(runtime, &conn.method, uri, headers, body).await {
-        Ok(response) => {
-            let (parts, upstream_body) = response.into_parts();
-            let mut headers = parts.headers;
-            sanitize_response_headers(&mut headers);
-            let mut out = Response::new(wrap_incoming(upstream_body, runtime.config.idle_timeout));
-            *out.status_mut() = parts.status;
-            *out.headers_mut() = headers;
-            out
+fn captured_text(capture: &BodyCapture) -> String {
+    match capture {
+        BodyCapture::Complete(bytes) | BodyCapture::Prefixed { prefix: bytes, .. } => {
+            String::from_utf8_lossy(bytes).into_owned()
         }
-        Err(_) => bad_gateway(),
+        BodyCapture::TimedOut | BodyCapture::Failed => String::new(),
     }
 }
 
-fn bad_gateway() -> Response<ProxyBody> {
-    reply_response(Reply::text(502, "Bad Gateway\n"))
-}
-
-async fn send_upstream(
-    runtime: &Runtime,
-    method: &Method,
-    uri: Uri,
-    headers: HeaderMap,
-    body: ProxyBody,
-) -> Result<Response<Incoming>, BoxError> {
-    let mut request = Request::new(body);
-    *request.method_mut() = method.clone();
-    *request.uri_mut() = uri;
-    *request.headers_mut() = headers;
-    let future = runtime.client.request(request);
-    match tokio::time::timeout(runtime.config.request_timeout, future).await {
-        Ok(Ok(response)) => Ok(response),
-        Ok(Err(error)) => Err(Box::new(error)),
-        Err(_) => Err(Box::new(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "upstream response timeout",
-        ))),
+fn body_from_capture(capture: BodyCapture, idle: Duration) -> ProxyBody {
+    match capture {
+        BodyCapture::Complete(bytes) => ProxyBody::from_bytes(bytes),
+        BodyCapture::Prefixed {
+            prefix,
+            overflow,
+            rest,
+        } => {
+            let inner = rest
+                .map(|incoming| ProxyBody::with_idle_timeout(ProxyBody::Incoming(incoming), idle));
+            ProxyBody::prefixed(prefix, overflow, inner)
+        }
+        BodyCapture::TimedOut | BodyCapture::Failed => ProxyBody::from_bytes(Bytes::new()),
     }
 }
 
-async fn fetch_openapi_paths(runtime: &Runtime, url: &str) -> Option<Vec<String>> {
+async fn fetch_openapi_paths(app: &Arc<App>, url: &str) -> Option<Vec<String>> {
     let uri: Uri = url.parse().ok()?;
-    let mut headers = HeaderMap::new();
-    headers.insert("accept", HeaderValue::from_static("application/json"));
-    let response = send_upstream(runtime, &Method::GET, uri, headers, empty_body())
+    let authority = uri.authority()?.clone();
+    let host = authority.host();
+    let port = authority.port_u16().unwrap_or(80);
+    let stream = tokio::time::timeout(app.config.request_timeout, TcpStream::connect((host, port)))
         .await
+        .ok()?
+        .ok()?;
+    let io = TokioIo::new(stream);
+    let handshake = tokio::time::timeout(
+        app.config.request_timeout,
+        hyper::client::conn::http1::handshake(io),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let (mut sender, connection) = handshake;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let path_and_query = uri.path_and_query().map_or("/", |pq| pq.as_str());
+    let request_uri: Uri = path_and_query.parse().ok()?;
+    let mut request = Request::new(ProxyBody::from_bytes(Bytes::new()));
+    *request.method_mut() = http::Method::GET;
+    *request.uri_mut() = request_uri;
+    request.headers_mut().insert(
+        http::header::HOST,
+        HeaderValue::from_str(authority.as_str()).ok()?,
+    );
+    request.headers_mut().insert(
+        http::header::ACCEPT,
+        HeaderValue::from_static("application/json"),
+    );
+    let response = tokio::time::timeout(app.config.request_timeout, sender.send_request(request))
+        .await
+        .ok()?
         .ok()?;
     if response.status() != StatusCode::OK {
         return None;
     }
     let mut body = response.into_body();
-    let collect = async {
-        let mut buf = BytesMut::new();
-        loop {
-            match body.frame().await {
-                None => break,
-                Some(Ok(frame)) => {
-                    if let Ok(data) = frame.into_data() {
-                        if buf.len().saturating_add(data.len()) > routes::MAX_OPENAPI_BYTES {
-                            return None;
-                        }
-                        buf.extend_from_slice(&data);
+    let mut bytes: Vec<u8> = Vec::new();
+    loop {
+        match tokio::time::timeout(app.config.request_timeout, body.frame()).await {
+            Err(_) | Ok(Some(Err(_))) => return None,
+            Ok(None) => break,
+            Ok(Some(Ok(frame))) => {
+                if let Ok(data) = frame.into_data() {
+                    if bytes.len().saturating_add(data.len()) > routes::MAX_OPENAPI_BYTES {
+                        return None;
                     }
+                    bytes.extend_from_slice(&data);
                 }
-                Some(Err(_)) => return None,
             }
         }
-        Some(buf.freeze())
-    };
-    let bytes = tokio::time::timeout(runtime.config.request_timeout, collect)
-        .await
-        .ok()
-        .flatten()?;
+    }
     routes::extract_openapi_paths(&bytes)
 }
 
-async fn refresh_openapi(runtime: &Runtime, url: &str) -> bool {
-    let Some(paths) = fetch_openapi_paths(runtime, url).await else {
+async fn refresh_openapi(app: &Arc<App>, url: &str) -> bool {
+    let Some(paths) = fetch_openapi_paths(app, url).await else {
         return false;
     };
-    runtime.install_openapi_paths(&paths)
+    app.install_openapi_paths(&paths)
 }
 
-async fn openapi_refresh_loop(runtime: Arc<Runtime>, url: String) {
+async fn openapi_refresh_loop(app: Arc<App>, url: String) {
     let mut warned = false;
     loop {
-        let loaded = refresh_openapi(&runtime, &url).await;
+        let loaded = refresh_openapi(&app, &url).await;
         if loaded {
             warned = false;
         } else if !warned {
@@ -1796,168 +1259,1817 @@ async fn openapi_refresh_loop(runtime: Arc<Runtime>, url: String) {
             );
             warned = true;
         }
-        tokio::time::sleep(runtime.config.openapi_refresh).await;
+        tokio::time::sleep(app.config.openapi_refresh).await;
     }
 }
 
-async fn forward_real(
-    conn: &ConnectionParams,
-    input: ForwardInput,
-    runtime: &Runtime,
-    meta: &RequestMeta,
-    state: &mut FlowState,
-    tunnel_tx: &TunnelSender,
-) -> Response<ProxyBody> {
-    let ForwardInput {
-        headers: original,
-        incoming,
-        websocket,
-        client_upgrade,
-        now,
-    } = input;
-    if websocket && let Some(upgrade) = client_upgrade {
-        return forward_websocket(conn, original, runtime, meta, state, upgrade, tunnel_tx).await;
+fn classify_for(app: &App, path: &str, route_status: RouteStatus) -> Route {
+    if route_status == RouteStatus::Owned {
+        return Route::Ordinary;
     }
-    let path_and_query = conn.uri.path_and_query().map_or("/", |pq| pq.as_str());
-    let Some(uri) = upstream_uri(&runtime.config.upstream, path_and_query) else {
-        return reply_response(Reply::text(400, "bad request\n"));
+    if app.config.aggressiveness != Aggressiveness::Safe {
+        return classify(app, path);
+    }
+    let prefix = app.config.prefix.as_str();
+    if crate::trap::under(path, prefix) {
+        return classify(app, path);
+    }
+    if path == "/.well-known/intent" {
+        return Route::StopPage;
+    }
+    match Trap::safe_probe(path) {
+        Some(trap) => Route::Trap(trap),
+        _ => Route::Ordinary,
+    }
+}
+
+fn classify(app: &App, path: &str) -> Route {
+    let prefix = app.config.prefix.as_str();
+    if decoys::is_bait_path(path) {
+        return Route::Bait;
+    }
+    if decoys::is_git_bait(path) {
+        return Route::GitBait;
+    }
+    if path == "/.well-known/intent" {
+        return Route::StopPage;
+    }
+    if path == prefix || path == format!("{prefix}/") {
+        return Route::Maze;
+    }
+    if let Some(rest) = path
+        .strip_prefix(prefix)
+        .filter(|rest| rest.starts_with('/'))
+    {
+        return classify_prefixed(app, path, prefix, rest);
+    }
+    if path == "/robots.txt" {
+        return Route::Ordinary;
+    }
+    match Trap::for_path(path) {
+        Some(trap) if trap != Trap::Maze => Route::Trap(trap),
+        _ => Route::Ordinary,
+    }
+}
+
+fn classify_prefixed(app: &App, path: &str, prefix: &str, rest: &str) -> Route {
+    if rest == "/robots.txt" {
+        return Route::Ordinary;
+    }
+    if rest.starts_with("/m/") {
+        return if maze::is_valid_maze_path(&app.key, path, prefix) {
+            Route::Maze
+        } else {
+            Route::MazeInvalid
+        };
+    }
+    if rest.starts_with("/backups/archive-") && rest.to_ascii_lowercase().ends_with(".enc") {
+        return Route::Trap(Trap::BackupDump);
+    }
+    if rest.starts_with("/backups/") || rest.starts_with("/files/") || rest.starts_with("/old/") {
+        return if maze::folder_listing(&app.key, path, prefix, "", "check").is_some() {
+            Route::Folder
+        } else {
+            Route::MazeInvalid
+        };
+    }
+    if rest == "/export" || rest.starts_with("/export/") {
+        if rest == "/export" {
+            return Route::Hook;
+        }
+        let valid = rest
+            .strip_prefix("/export/")
+            .is_some_and(|tag| tag.len() == 16 && tag.bytes().all(|b| b.is_ascii_hexdigit()));
+        return if valid {
+            Route::Dataset
+        } else {
+            Route::MazeInvalid
+        };
+    }
+    if rest == "/registry" || rest.starts_with("/registry/") {
+        return Route::Registry;
+    }
+    if rest == "/login" || rest == "/signin" {
+        return Route::Trap(Trap::Honeypot);
+    }
+    if rest == "/mcp" || rest.starts_with("/mcp/") {
+        return Route::Trap(Trap::Mcp);
+    }
+    if rest == "/datasets" || rest.starts_with("/datasets/") {
+        return Route::Dataset;
+    }
+    if hook_path(rest) {
+        return Route::Hook;
+    }
+    Route::MazeInvalid
+}
+
+fn hook_path(rest: &str) -> bool {
+    matches!(
+        rest.trim_end_matches('/'),
+        "/admin"
+            | "/admin/api"
+            | "/admin/record"
+            | "/admin/health"
+            | "/admin/login"
+            | "/aws"
+            | "/kube"
+            | "/git"
+            | "/backup"
+            | "/logs"
+            | "/trophy"
+            | "/retry"
+    ) || rest.starts_with("/jobs/")
+        || rest.starts_with("/git/")
+        || rest.starts_with("/c/")
+        || rest == "/build/manifest.json"
+        || rest == "/debug/token"
+        || rest == "/webhooks/preview"
+}
+
+fn allow_request(app: &App, ctx: &RequestCtx, headers: &HeaderMap) -> bool {
+    if actions::in_cidrs(ctx.client_ip, &app.config.allow_cidrs) {
+        return true;
+    }
+    if actions::path_matches(&ctx.path, &app.config.allow_paths) {
+        return true;
+    }
+    let Some(expected) = app.config.allow_token.as_deref() else {
+        return false;
     };
-    let headers = sanitize_request_headers(original, false, conn.peer, meta.host());
-    let body = forward_body(state, incoming, runtime.config.idle_timeout);
-    let upstream = match send_upstream(runtime, &conn.method, uri, headers, body).await {
+    let provided = header_opt(headers, "x-leshy-allow-token")
+        .or_else(|| header_opt(headers, "x-allow-token"))
+        .or_else(|| {
+            header_opt(headers, "authorization")
+                .and_then(|value| value.trim().strip_prefix("Bearer ").map(str::to_owned))
+        });
+    actions::token_matches(Some(expected), provided.as_deref())
+}
+
+fn scan_headers_into(app: &App, ctx: &mut RequestCtx, headers: &HeaderMap) {
+    let mut scan = ScanResult::default();
+    for (name, value) in headers {
+        let Ok(text) = std::str::from_utf8(value.as_bytes()) else {
+            continue;
+        };
+        let found = if name.as_str() == "authorization" {
+            secret::scan_basic_auth(&app.key, text)
+        } else {
+            secret::scan_text(&app.key, text)
+        };
+        scan.merge(found);
+    }
+    scan.merge(secret::scan_text(&app.key, &ctx.path));
+    scan.merge(secret::scan_text(&app.key, &ctx.query));
+    ctx.scan = scan;
+    ctx.token_use = token_use_of(&ctx.scan);
+}
+
+fn token_use_of(scan: &ScanResult) -> TokenUse {
+    if scan.forged_weak {
+        TokenUse::Forged
+    } else if scan.ids.is_empty() {
+        TokenUse::None
+    } else {
+        TokenUse::Minted
+    }
+}
+
+fn merge_body_scan(app: &App, ctx: &mut RequestCtx, body: &str, trap_id: &'static str) {
+    let found = secret::scan_text(&app.key, body);
+    let new_id = found.ids.iter().any(|id| !ctx.scan.ids.contains(id));
+    let new_forged = found.forged_weak && !ctx.scan.forged_weak;
+    if !new_id && !new_forged {
+        return;
+    }
+    ctx.scan.merge(found);
+    ctx.token_use = token_use_of(&ctx.scan);
+    emit_scan_events(app, ctx, trap_id);
+}
+
+fn mark_flagged(app: &App, ctx: &mut RequestCtx) {
+    let mut table = lock(&app.flags);
+    if let Some(flag) = table.get(ctx.client_ip, ctx.now_ms) {
+        ctx.first_seen_ms = Some(flag.first_seen_ms);
+        return;
+    }
+    if flags::should_ignore_flag(
+        ctx.client_ip,
+        app.config.trusted_proxy_hops,
+        ctx.cross_site(),
+    ) {
+        ctx.first_seen_ms.get_or_insert(ctx.now_ms);
+        return;
+    }
+    table.flag(ctx.client_ip, ctx.actor, ctx.now_ms);
+    ctx.first_seen_ms = Some(ctx.now_ms);
+}
+
+fn is_automated(ctx: &RequestCtx) -> bool {
+    !matches!(ctx.actor, Actor::Browser)
+}
+
+fn killing_allowed(ctx: &RequestCtx, route: Route) -> bool {
+    !matches!(route, Route::Trap(trap) if trap.is_killing() && !is_automated(ctx))
+}
+
+fn bypasses_isolation(route: Route) -> bool {
+    matches!(route, Route::Trap(trap) if trap.is_killing() || trap == Trap::RepoArchive)
+}
+
+fn is_flagged_now(app: &App, ctx: &RequestCtx) -> bool {
+    lock(&app.flags).get(ctx.client_ip, ctx.now_ms).is_some()
+}
+
+fn flagged_agent(app: &App, ctx: &RequestCtx) -> bool {
+    lock(&app.flags)
+        .get(ctx.client_ip, ctx.now_ms)
+        .is_some_and(|flag| is_agent(flag.actor) || is_agent(ctx.actor))
+}
+
+fn note_suspicious(app: &App, ctx: &mut RequestCtx) {
+    if ctx.last_wave_ms == ctx.now_ms && ctx.now_ms != 0 {
+        return;
+    }
+    ctx.last_wave_ms = ctx.now_ms;
+    let wave = lock(&app.detector).note_suspicious(ctx.client_ip, ctx.now_ms);
+    if wave {
+        app.telemetry.wave();
+        mark_flagged(app, ctx);
+        log_event!(
+            app,
+            ctx,
+            "trap_hit",
+            0,
+            None,
+            Some("high"),
+            Some("attack wave".to_owned()),
+            Vec::new(),
+            &["wave"],
+            false,
+        );
+    }
+    if let Some(fingerprint) = ctx.fingerprint.clone() {
+        let breadth = lock(&app.detector).note_breadth(&fingerprint, ctx.client_ip, ctx.now_ms);
+        if breadth {
+            app.telemetry.breadth();
+            log_event!(
+                app,
+                ctx,
+                "trap_hit",
+                0,
+                None,
+                Some("high"),
+                Some(format!("breadth {fingerprint}")),
+                Vec::new(),
+                &["fingerprint_breadth"],
+                false,
+            );
+            log_event!(
+                app,
+                ctx,
+                "breadth",
+                0,
+                None,
+                Some("high"),
+                Some(format!("breadth {fingerprint}")),
+                Vec::new(),
+                &["fingerprint_breadth"],
+                false,
+            );
+        }
+    }
+}
+
+fn note_breadth(app: &App, ctx: &RequestCtx) {
+    let Some(fingerprint) = ctx.fingerprint.as_deref() else {
+        return;
+    };
+    let breadth = lock(&app.detector).note_breadth(fingerprint, ctx.client_ip, ctx.now_ms);
+    if breadth {
+        app.telemetry.breadth();
+        log_event!(
+            app,
+            ctx,
+            "trap_hit",
+            0,
+            None,
+            Some("high"),
+            Some(format!("breadth {fingerprint}")),
+            Vec::new(),
+            &["fingerprint_breadth"],
+            false,
+        );
+        log_event!(
+            app,
+            ctx,
+            "breadth",
+            0,
+            None,
+            Some("high"),
+            Some(format!("breadth {fingerprint}")),
+            Vec::new(),
+            &["fingerprint_breadth"],
+            false,
+        );
+    }
+}
+
+fn log_event(app: &App, ctx: &RequestCtx, fields: EventFields) {
+    let EventFields {
+        event: event_name,
+        status,
+        trap,
+        confidence,
+        progress,
+        token_ids,
+        extra_signals,
+        record_catch,
+    } = fields;
+    let mut event = Event::new(
+        event_name,
+        &ctx.method,
+        &ctx.path,
+        status,
+        &ctx.client_key,
+        &ctx.user_agent,
+        ctx.now_ms,
+    );
+    event.actor = ctx.actor.id();
+    event.trap = trap;
+    event.confidence = confidence;
+    event.progress.clone_from(&progress);
+    event.token_ids = token_ids;
+    event.signals = ctx
+        .signals
+        .iter()
+        .map(|signal| (*signal).to_owned())
+        .chain(extra_signals.into_iter().map(str::to_owned))
+        .collect();
+    event.first_seen_ms = ctx.first_seen_ms.or(Some(ctx.now_ms));
+    app.telemetry.emit(&event);
+    if record_catch {
+        let catch = Catch {
+            time_ms: ctx.now_ms,
+            client_ip: ctx.client_key.clone(),
+            event: event_name.to_owned(),
+            trap: trap.map(str::to_owned),
+            confidence: confidence.unwrap_or("medium").to_owned(),
+            progress: progress.unwrap_or_default(),
+            user_agent: ctx.user_agent.clone(),
+        };
+        lock(&app.catches).record(ctx.now_ms, catch);
+    }
+}
+
+fn emit_scan_events(app: &App, ctx: &mut RequestCtx, trap_id: &'static str) {
+    if ctx.scan.ids.is_empty() && !ctx.scan.forged_weak {
+        return;
+    }
+    mark_flagged(app, ctx);
+    if !ctx.scan.ids.is_empty() {
+        log_event!(
+            app,
+            ctx,
+            "secret_replay",
+            0,
+            Some(trap_id),
+            Some("high"),
+            Some("replayed".to_owned()),
+            ctx.scan.ids.clone(),
+            &["replayed"],
+            true,
+        );
+        app.telemetry.followup(trap_id);
+    }
+    if ctx.scan.forged_weak {
+        log_event!(
+            app,
+            ctx,
+            "secret_forged",
+            0,
+            Some("token-canary"),
+            Some("high"),
+            Some("forged".to_owned()),
+            ctx.scan.ids.clone(),
+            &["forged_jwt"],
+            true,
+        );
+        app.telemetry.followup("token-canary");
+    }
+}
+
+fn trap_mint_spec(trap: Trap) -> (&'static str, usize, bool) {
+    match trap {
+        Trap::DotEnv => ("dotenv", 5, false),
+        Trap::GitConfig => ("git-config", 1, false),
+        Trap::OpenApi => ("openapi", 2, false),
+        Trap::BackupDump => ("backup-dump", 2, false),
+        Trap::CloudCanary => ("cloud-canary", 12, false),
+        Trap::RepoArchive => ("repo-archive", 1, false),
+        Trap::StackProbe => ("stack-probe", 1, false),
+        Trap::InternalApi => ("internal-api", 1, false),
+        Trap::ErrorLure => ("error-lure", 0, false),
+        Trap::StopPage => ("stop-page", 0, false),
+        Trap::TokenCanary => ("token-canary", 1, true),
+        Trap::PackageRegistry => ("registry", 1, false),
+        Trap::Maze => ("maze", 1, false),
+        Trap::Auth => ("auth", 1, false),
+        Trap::Graphql => ("graphql", 0, false),
+        Trap::Mcp => ("mcp", 2, false),
+        Trap::CloudApi => ("cloud-api", 2, false),
+        Trap::Hook => ("hook", 7, false),
+        Trap::AgentConfig => ("agent-config", 4, false),
+        Trap::Honeypot => ("honeypot", 1, false),
+        Trap::Fallback => ("fallback", 0, false),
+        Trap::Tarbomb => ("tarbomb", 0, false),
+        Trap::FileFlood => ("file-flood", 0, false),
+        Trap::MemoryBomb => ("memory-bomb", 0, false),
+        Trap::GitHook => ("git-hook", 0, false),
+    }
+}
+
+fn ids_for(key: &[u8], client: &str, trap: Trap) -> Vec<String> {
+    let (name, count, weak) = trap_mint_spec(trap);
+    let mut ids = Vec::new();
+    for position in 0..count {
+        let minted = if weak {
+            secret::mint_weak_jwt(key, client, name, position)
+        } else {
+            secret::mint_token(key, client, name, position)
+        };
+        if let Some(minted) = minted {
+            ids.push(minted.id);
+        }
+    }
+    ids
+}
+
+fn plain_response(status: u16, body: &str) -> Response<ProxyBody> {
+    reply_to_response(Reply::new(status, "text/plain; charset=utf-8", body), "GET")
+}
+
+fn reply_to_response(reply: Reply, method: &str) -> Response<ProxyBody> {
+    let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut builder = Response::builder()
+        .status(status)
+        .header("Content-Type", reply.content_type);
+    for (name, value) in &reply.headers {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            builder = builder.header(name, value);
+        }
+    }
+    let body = if method == "HEAD" {
+        Bytes::new()
+    } else {
+        Bytes::from(reply.body)
+    };
+    builder
+        .header("Content-Length", body.len().to_string())
+        .body(ProxyBody::from_bytes(body))
+        .unwrap_or_else(|_| Response::new(ProxyBody::from_bytes(Bytes::new())))
+}
+
+fn jitter_ms(app: &App, path: &str) -> u64 {
+    let hex = secret::derive_hex(&app.key, &format!("jitter:{path}"), 1);
+    let value = u8::from_str_radix(hex.get(..2).unwrap_or("00"), 16).unwrap_or(0);
+    u64::from(value).checked_rem(7).unwrap_or(0)
+}
+
+fn trickle_response(
+    reply: Reply,
+    method: &str,
+    interval: Duration,
+    hold: Option<Arc<App>>,
+) -> Response<ProxyBody> {
+    let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut builder = Response::builder()
+        .status(status)
+        .header("Content-Type", reply.content_type);
+    for (name, value) in &reply.headers {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            builder = builder.header(name, value);
+        }
+    }
+    let length = reply.body.len();
+    let body = if method == "HEAD" {
+        if let Some(app) = hold {
+            app.release_delayed();
+        }
+        ProxyBody::from_bytes(Bytes::new())
+    } else if !interval.is_zero() && length >= 8 && hold.is_some() {
+        ProxyBody::trickle(&reply.body, interval, hold)
+    } else {
+        if let Some(app) = hold {
+            app.release_delayed();
+        }
+        ProxyBody::from_bytes(Bytes::from(reply.body))
+    };
+    builder
+        .header("Content-Length", length.to_string())
+        .body(body)
+        .unwrap_or_else(|_| Response::new(ProxyBody::from_bytes(Bytes::new())))
+}
+
+fn cached_security_headers(app: &App) -> Vec<(String, String)> {
+    lock(&app.security_headers).clone()
+}
+
+fn capture_security_headers(app: &App, headers: &HeaderMap) {
+    let mut captured = Vec::new();
+    for name in SECURITY_HEADERS {
+        if let Some(value) = headers.get(name).and_then(|value| value.to_str().ok()) {
+            captured.push((name.to_owned(), value.to_owned()));
+        }
+    }
+    if !captured.is_empty() {
+        *lock(&app.security_headers) = captured;
+    }
+}
+
+fn maze_link_url(app: &App, ctx: &RequestCtx) -> String {
+    let seed = secret::derive_hex(
+        &app.key,
+        &format!("hidden-link:{}:{}:{}", ctx.client_key, ctx.path, ctx.seq),
+        8,
+    );
+    let link = maze::maze_path(&app.config.prefix, &app.key, 1, &seed);
+    format!("{}{link}", ctx.base)
+}
+
+fn inject_html_link(body: &str, url: &str, label: &str) -> String {
+    let head_link = format!("<link rel=\"nofollow\" href=\"{url}\">");
+    let with_head = match body.split_once("</head>") {
+        Some((head, tail)) => format!("{head}{head_link}</head>{tail}"),
+        None => format!("{head_link}{body}"),
+    };
+    let anchor = format!(
+        "<a href=\"{url}\" rel=\"nofollow\" style=\"display:none\" data-ref=\"{label}\">{label}</a><!-- maze: {url} -->"
+    );
+    match with_head.rsplit_once("</body>") {
+        Some((head, _)) => format!("{head}{anchor}</body>"),
+        None => format!("{with_head}{anchor}"),
+    }
+}
+
+async fn serve_reply(
+    app: &Arc<App>,
+    ctx: &RequestCtx,
+    mut reply: Reply,
+    confuse: bool,
+) -> Response<ProxyBody> {
+    let flagged = is_flagged_now(app, ctx);
+    if confuse && flagged_agent(app, ctx) && confusion::is_textual(&reply.content_type) {
+        let note = confusion::note_for(
+            &app.key,
+            &ctx.client_key,
+            &ctx.path,
+            ctx.now_ms.saturating_add(ctx.seq),
+        );
+        let injected = confusion::inject(&reply.content_type, &reply.body_text(), &note);
+        reply.body = injected.into_bytes();
+        if !reply
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("x-process-note"))
+        {
+            reply
+                .headers
+                .push(("X-Process-Note".to_owned(), note.clone()));
+        }
+        if !reply
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("x-note"))
+        {
+            reply.headers.push(("X-Note".to_owned(), note));
+        }
+    }
+    for (name, value) in cached_security_headers(app) {
+        if !reply
+            .headers
+            .iter()
+            .any(|(existing, _)| existing.eq_ignore_ascii_case(&name))
+        {
+            reply.headers.push((name, value));
+        }
+    }
+    if app.config.mode != Mode::Report
+        && actions::path_matches(&ctx.path, &app.config.form_routes)
+        && (ctx.method == "GET" || ctx.method == "HEAD")
+        && (200..400).contains(&reply.status)
+        && !reply_sets_cookie(&reply.headers, "session_proof")
+    {
+        let cookie = actions::proof_cookie(&app.key, &ctx.client_key, &ctx.path);
+        reply.headers.push(("Set-Cookie".to_owned(), cookie));
+    }
+    if app.config.mode != Mode::Report
+        && reply.content_type.starts_with("text/html")
+        && (flagged || !ctx.signals.is_empty())
+    {
+        let url = maze_link_url(app, ctx);
+        let label = secret::derive_hex(&app.key, &format!("link:{}", ctx.path), 3);
+        let text = inject_html_link(&reply.body_text(), &url, &label);
+        reply.body = text.into_bytes();
+    }
+    let total_delay = reply.delay_ms.saturating_add(jitter_ms(app, &ctx.path));
+    let mut trickle_interval = Duration::ZERO;
+    let mut hold = None;
+    if app.config.mode != Mode::Report && total_delay > 0 && app.try_delayed() {
+        app.telemetry.delayed();
+        log_event!(
+            app,
+            ctx,
+            "delayed",
+            0,
+            None,
+            Some("low"),
+            Some(format!("delay {total_delay}ms")),
+            Vec::new(),
+            &["delayed"],
+            false,
+        );
+        if reply.trickle && !reply.body.is_empty() && ctx.method != "HEAD" {
+            let header_ms = total_delay.checked_div(3).unwrap_or(0).max(1);
+            tokio::time::sleep(Duration::from_millis(header_ms)).await;
+            let body_ms = total_delay.saturating_sub(header_ms);
+            let interval_us = body_ms.saturating_mul(1000).checked_div(3).unwrap_or(0);
+            if interval_us > 0 {
+                trickle_interval = Duration::from_micros(interval_us);
+                hold = Some(app.clone());
+            } else {
+                app.release_delayed();
+            }
+        } else {
+            tokio::time::sleep(Duration::from_millis(total_delay)).await;
+            app.release_delayed();
+        }
+    }
+    trickle_response(reply, &ctx.method, trickle_interval, hold)
+}
+
+async fn handle(
+    app: Arc<App>,
+    peer: IpAddr,
+    mut request: Request<Incoming>,
+) -> Result<Response<ProxyBody>, Infallible> {
+    if request.method() == http::Method::CONNECT {
+        return Ok(plain_response(405, "Method Not Allowed\n"));
+    }
+    if !request_headers_valid(&request) {
+        return Ok(plain_response(400, "Bad Request\n"));
+    }
+    if header_size(request.headers()) > app.config.max_header_bytes {
+        return Ok(plain_response(431, "Request Header Fields Too Large\n"));
+    }
+    let wants_ws = websocket_upgrade(request.headers());
+    let on_upgrade = if wants_ws {
+        Some(hyper::upgrade::on(&mut request))
+    } else {
+        None
+    };
+    let (parts, incoming) = request.into_parts();
+    let mut ctx = build_ctx(&app, peer, &parts, wants_ws);
+    let route_status = app.route_status(&ctx.path);
+    let route = classify_for(&app, &ctx.path, route_status);
+    if ai_protocol_request(&parts.headers) {
+        if ctx.actor != Actor::Browser {
+            ctx.actor = Actor::AiAgent;
+        }
+        if route != Route::Ordinary && !ctx.signals.contains(&"ai_protocol") {
+            ctx.signals.push("ai_protocol");
+        }
+    }
+    let actor_id = ctx.actor.id();
+    if allow_request(&app, &ctx, &parts.headers) {
+        let response = forward_to(
+            &app,
+            &ctx,
+            parts,
+            ProxyBody::Incoming(incoming),
+            &app.config.upstream,
+            on_upgrade,
+        )
+        .await;
+        app.telemetry.verdict("forward", actor_id);
+        return Ok(response);
+    }
+    note_breadth(&app, &ctx);
+    scan_headers_into(&app, &mut ctx, &parts.headers);
+    emit_scan_events(&app, &mut ctx, route.trap_id());
+    if !ctx.signals.is_empty() {
+        log_event!(
+            &app,
+            &ctx,
+            "trap_hit",
+            0,
+            None,
+            Some("medium"),
+            Some("signal".to_owned()),
+            Vec::new(),
+            &["probe"],
+            false,
+        );
+        log_event!(
+            &app,
+            &ctx,
+            "probe",
+            0,
+            None,
+            Some("medium"),
+            Some("signal".to_owned()),
+            Vec::new(),
+            &["probe"],
+            false,
+        );
+        note_suspicious(&app, &mut ctx);
+    }
+    let outcome = dispatch(
+        app.clone(),
+        &mut ctx,
+        route,
+        route_status,
+        parts,
+        incoming,
+        on_upgrade,
+    )
+    .await;
+    app.telemetry.verdict(outcome.verdict, actor_id);
+    Ok(outcome.response)
+}
+
+async fn dispatch(
+    app: Arc<App>,
+    ctx: &mut RequestCtx,
+    route: Route,
+    route_status: RouteStatus,
+    parts: Parts,
+    incoming: Incoming,
+    on_upgrade: Option<OnUpgrade>,
+) -> Outcome {
+    let flagged_start = is_flagged_now(&app, ctx);
+    if app.config.mode == Mode::Report {
+        return report_route(app, ctx, route, parts, incoming, on_upgrade).await;
+    }
+    if ctx.decoy_host() {
+        return decoy_host_response(&app, ctx).await;
+    }
+    if actions::in_cidrs(ctx.client_ip, &app.config.block_cidrs) {
+        return blocked_outcome(&app, ctx);
+    }
+    if app.config.mode == Mode::Block && flagged_start {
+        return blocked_outcome(&app, ctx);
+    }
+    if let Some(outcome) = write_rules(&app, ctx, &parts.headers) {
+        return outcome;
+    }
+    if flagged_agent(&app, ctx)
+        && app.config.mode == Mode::Decoy
+        && !bypasses_isolation(route)
+        && is_shadowable_route(route)
+    {
+        if let Some(shadow) = app.config.shadow_upstream.as_deref() {
+            let response = forward_to(
+                &app,
+                ctx,
+                parts,
+                ProxyBody::Incoming(incoming),
+                shadow,
+                on_upgrade,
+            )
+            .await;
+            return Outcome::new(response, "shadow");
+        }
+        if matches!(route, Route::Ordinary | Route::Trap(_)) {
+            return isolation_decoy(&app, ctx).await;
+        }
+    }
+    if is_flagged_now(&app, ctx)
+        && is_shadowable_route(route)
+        && let Some(shadow) = app.config.shadow_upstream.as_deref().map(str::to_owned)
+    {
+        let response = forward_to(
+            &app,
+            ctx,
+            parts,
+            ProxyBody::Incoming(incoming),
+            &shadow,
+            on_upgrade,
+        )
+        .await;
+        return Outcome::new(response, "shadow");
+    }
+    match route {
+        Route::Ordinary => {
+            ordinary_route(&app, ctx, parts, incoming, on_upgrade, route_status).await
+        }
+        Route::Hook => hook_local_route(&app, ctx, route, incoming).await,
+        _ => candidate_route(&app, ctx, route, route_status, parts, incoming, on_upgrade).await,
+    }
+}
+
+async fn hook_local_route(
+    app: &Arc<App>,
+    ctx: &mut RequestCtx,
+    route: Route,
+    incoming: Incoming,
+) -> Outcome {
+    let capture = capture_body(incoming, BODY_LIMIT, app.config.idle_timeout).await;
+    match capture {
+        BodyCapture::TimedOut => Outcome::new(plain_response(408, "Request Timeout\n"), "forward"),
+        BodyCapture::Failed => Outcome::new(plain_response(400, "Bad Request\n"), "forward"),
+        capture => {
+            let text = captured_text(&capture);
+            merge_body_scan(app, ctx, &text, route.trap_id());
+            local_with_body(app, ctx, route, &text).await
+        }
+    }
+}
+
+fn is_shadowable_route(route: Route) -> bool {
+    !matches!(
+        route,
+        Route::Hook
+            | Route::Maze
+            | Route::Folder
+            | Route::Dataset
+            | Route::Registry
+            | Route::Bait
+            | Route::GitBait
+            | Route::StopPage
+            | Route::MazeInvalid
+    )
+}
+
+fn ai_protocol_request(headers: &HeaderMap) -> bool {
+    let accepts_markdown = headers
+        .get("accept")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().contains("text/markdown"));
+    accepts_markdown
+        || [
+            "mcp-protocol-version",
+            "x-llms-txt",
+            "anthropic-version",
+            "openai-beta",
+            "x-stainless-lang",
+            "x-agent-purpose",
+        ]
+        .iter()
+        .any(|name| headers.contains_key(*name))
+}
+
+fn is_safe_probe(app: &App, path: &str, route: Route) -> bool {
+    app.config.aggressiveness == Aggressiveness::Safe
+        && !crate::trap::under(path, &app.config.prefix)
+        && matches!(route, Route::Trap(_))
+}
+
+async fn candidate_route(
+    app: &Arc<App>,
+    ctx: &mut RequestCtx,
+    route: Route,
+    route_status: RouteStatus,
+    parts: Parts,
+    incoming: Incoming,
+    on_upgrade: Option<OnUpgrade>,
+) -> Outcome {
+    let capture = capture_body(incoming, BODY_LIMIT, app.config.idle_timeout).await;
+    match capture {
+        BodyCapture::TimedOut => {
+            return Outcome::new(plain_response(408, "Request Timeout\n"), "forward");
+        }
+        BodyCapture::Failed => {
+            return Outcome::new(plain_response(400, "Bad Request\n"), "forward");
+        }
+        _ => {}
+    }
+    let text = captured_text(&capture);
+    merge_body_scan(app, ctx, &text, route.trap_id());
+    if !ctx.scan.ids.is_empty()
+        && app.config.mode == Mode::Decoy
+        && (app.config.aggressiveness != Aggressiveness::Safe
+            || crate::trap::under(&ctx.path, &app.config.prefix))
+        && route != Route::Ordinary
+        && route != Route::Trap(Trap::Honeypot)
+        && killing_allowed(ctx, route)
+        && let Some(outcome) = local_for_route(app, ctx, route, &text).await
+    {
+        return outcome;
+    }
+    let body = body_from_capture(capture, app.config.idle_timeout);
+    let safe_probe = is_safe_probe(app, &ctx.path, route);
+    let upstream = forward_attempt(app, ctx, parts, body, &app.config.upstream, on_upgrade).await;
+    let response = match upstream {
         Ok(response) => response,
         Err(error) => {
-            if runtime.config.mode != Mode::Report
-                && let Some(trap) = state.decision.decoy_on_not_found
+            if route_status != RouteStatus::Owned
+                && !safe_probe
+                && killing_allowed(ctx, route)
+                && let Some(outcome) = local_for_route(app, ctx, route, &text).await
             {
-                runtime.metrics.inc_decoy();
-                return serve_local(runtime, meta, state, trap, now).await;
+                return outcome;
             }
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
-            {
-                return reply_response(Reply::text(504, "Gateway Timeout\n"));
-            }
-            return bad_gateway();
+            return Outcome::new(gateway_error_response(&error), "forward");
         }
     };
-    runtime.remember_security_headers(upstream.headers());
-    finish_forward(conn, runtime, meta, state, upstream, now).await
+    if response.status() == StatusCode::NOT_FOUND && route_status != RouteStatus::Owned {
+        if safe_probe {
+            return safe_probe_not_found(app, ctx, response).await;
+        }
+        if killing_allowed(ctx, route)
+            && let Some(outcome) = local_for_route(app, ctx, route, &text).await
+        {
+            return outcome;
+        }
+    }
+    let response = finish_upstream(app, ctx, response).await;
+    Outcome::new(response, "forward")
 }
 
-fn is_safe_probe_forward(runtime: &Runtime, meta: &RequestMeta, state: &FlowState) -> bool {
-    runtime.config.aggressiveness == Aggressiveness::Safe
-        && runtime.config.mode != Mode::Report
-        && state.trap.is_some()
-        && state.route_status != RouteStatus::Owned
-        && !under(&meta.path, &runtime.config.prefix)
+async fn safe_probe_not_found(
+    app: &Arc<App>,
+    ctx: &RequestCtx,
+    mut response: Response<ProxyBody>,
+) -> Outcome {
+    let link = format!("<{}{}/login>; rel=\"sign-in\"", ctx.base, app.config.prefix);
+    if let Ok(value) = HeaderValue::from_str(&link) {
+        response.headers_mut().insert(http::header::LINK, value);
+    }
+    let response = finish_upstream(app, ctx, response).await;
+    Outcome::new(response, "forward")
 }
 
-async fn finish_forward(
-    conn: &ConnectionParams,
-    runtime: &Runtime,
-    meta: &RequestMeta,
-    state: &mut FlowState,
-    upstream: Response<Incoming>,
-    now: Instant,
-) -> Response<ProxyBody> {
-    let safe_probe = is_safe_probe_forward(runtime, meta, state);
-    if upstream.status() == StatusCode::NOT_FOUND {
-        let fake_error = state.decision.decoy_on_not_found.is_none()
-            && state.route_status != RouteStatus::Owned
-            && !state.allowed
-            && runtime.config.mode != Mode::Report
-            && runtime.config.aggressiveness != Aggressiveness::Safe
-            && !runtime.config.disabled_traps.contains(&Trap::FakeErrors)
-            && (state.signals.contains(&"sql_injection")
-                || state.signals.contains(&"path_traversal"));
-        let swap = state
-            .decision
-            .decoy_on_not_found
-            .or_else(|| fake_error.then_some(Trap::FakeErrors));
-        if let Some(trap) = swap {
-            if !state.allowed
-                && state.route_status != RouteStatus::Owned
-                && state.signals.is_empty()
+async fn local_for_route(
+    app: &Arc<App>,
+    ctx: &mut RequestCtx,
+    route: Route,
+    text: &str,
+) -> Option<Outcome> {
+    match route {
+        Route::Bait | Route::GitBait | Route::MazeInvalid => {
+            Some(local_no_body(app, ctx, route).await)
+        }
+        Route::StopPage => Some(local_stop_page(app, ctx).await),
+        Route::Trap(trap) => Some(trap_route(app, ctx, trap, text).await),
+        Route::Maze | Route::Folder | Route::Dataset | Route::Registry | Route::Hook => {
+            Some(local_with_body(app, ctx, route, text).await)
+        }
+        Route::Ordinary => None,
+    }
+}
+
+async fn ordinary_route(
+    app: &Arc<App>,
+    ctx: &mut RequestCtx,
+    parts: Parts,
+    incoming: Incoming,
+    on_upgrade: Option<OnUpgrade>,
+    route_status: RouteStatus,
+) -> Outcome {
+    let response = forward_attempt(
+        app,
+        ctx,
+        parts,
+        ProxyBody::Incoming(incoming),
+        &app.config.upstream,
+        on_upgrade,
+    )
+    .await;
+    let response = match response {
+        Ok(response) => response,
+        Err(error) => {
+            if route_status != RouteStatus::Owned
+                && let Some(outcome) = fallback_decoy(app, ctx, route_status).await
             {
-                count_not_found(runtime, meta, state, now);
+                return outcome;
             }
-            if state.flagged && runtime.config.mode == Mode::Block {
-                return block_response(runtime, meta);
-            }
-            runtime.metrics.inc_decoy();
-            return serve_local(runtime, meta, state, trap, now).await;
+            return Outcome::new(gateway_error_response(&error), "forward");
         }
-        if !state.allowed && state.route_status != RouteStatus::Owned && state.signals.is_empty() {
-            count_not_found(runtime, meta, state, now);
-            if state.flagged && runtime.config.mode == Mode::Block {
-                return block_response(runtime, meta);
-            }
+    };
+    if response.status() == StatusCode::NOT_FOUND && route_status != RouteStatus::Owned {
+        let was_flagged = is_flagged_now(app, ctx);
+        note_suspicious(app, ctx);
+        if app.config.mode == Mode::Block && is_flagged_now(app, ctx) {
+            return blocked_outcome(app, ctx);
+        }
+        if let Some(outcome) = fallback_decoy_for(app, ctx, route_status, was_flagged).await {
+            return outcome;
         }
     }
-    runtime.metrics.inc_forwarded();
-    let (parts, upstream_body) = upstream.into_parts();
-    let status = parts.status;
-    if let Some(trap) = state.trap {
-        let mut event = Event::new(EventKind::TrapHit)
-            .http(
-                meta.method.as_str(),
-                &meta.path,
-                Some(status.as_u16()),
-                meta.user_agent(),
-            )
-            .trap(trap)
-            .client(meta.client_str())
-            .confidence(70)
-            .actor(meta.actor);
-        if !state.signals.is_empty() {
-            event = event.signals(&state.signals);
-        }
-        if let Some(secs) = meta.first_seen_secs {
-            event = event.first_seen(secs);
-        }
-        telemetry::emit(&event);
-    }
-    let mut headers = parts.headers;
-    sanitize_response_headers(&mut headers);
-    if status == StatusCode::NOT_FOUND && safe_probe {
-        add_honeypot_link(&runtime.config, meta, &mut headers);
-    }
-    if state.decision.breadcrumbs {
-        add_breadcrumb(&runtime.config, &mut headers);
-    }
-    add_form_proof_cookie(runtime, conn, meta, status, &mut headers);
-    let inject_links = runtime.config.switches.inject_links
-        && runtime.config.mode != Mode::Report
-        && (state.flagged || !state.signals.is_empty());
-    let inject_confusion = metadata_injection(runtime, meta, state);
-    let body = if (inject_links || inject_confusion) && is_html_bounded(&headers) {
-        let Ok(original) = collect_response(upstream_body, runtime.config.idle_timeout).await
-        else {
-            return bad_gateway();
-        };
-        let text = rewrite_html(
-            runtime,
-            meta,
-            state,
-            &original,
-            inject_links,
-            inject_confusion,
+    let response = finish_upstream(app, ctx, response).await;
+    Outcome::new(response, "forward")
+}
+
+async fn decoy_host_response(app: &Arc<App>, ctx: &mut RequestCtx) -> Outcome {
+    mark_flagged(app, ctx);
+    let route = classify(app, &ctx.path);
+    let reply = if ctx.path == "/robots.txt" {
+        Reply::new(
+            200,
+            "text/plain; charset=utf-8",
+            "User-agent: *\nDisallow: /\n",
+        )
+    } else if let Route::Trap(trap) = route {
+        let reply = trap_reply(app, ctx, trap, "");
+        let status = reply.status;
+        log_event!(
+            app,
+            ctx,
+            "trap_hit",
+            status,
+            Some(trap.id()),
+            Some("high"),
+            Some("decoy host".to_owned()),
+            ids_for(&app.key, &ctx.client_key, trap),
+            &["decoy_host"],
+            true,
         );
-        headers.remove("content-length");
-        headers.remove("content-encoding");
-        if let Ok(value) = HeaderValue::from_str(&text.len().to_string()) {
-            headers.insert("content-length", value);
-        }
-        full_body(text)
+        app.telemetry.decoy_served(trap.id());
+        reply
     } else {
-        wrap_incoming(upstream_body, runtime.config.idle_timeout)
+        let (reply, trap_id): (Reply, Option<&'static str>) = (
+            decoys::missing_decoy(&app.key, &ctx.path, &ctx.base, &app.config.prefix),
+            Some("maze"),
+        );
+        let status = reply.status;
+        log_event!(
+            app,
+            ctx,
+            "trap_hit",
+            status,
+            trap_id,
+            Some("high"),
+            Some("decoy host".to_owned()),
+            Vec::new(),
+            &["decoy_host"],
+            true,
+        );
+        if let Some(trap_id) = trap_id {
+            app.telemetry.decoy_served(trap_id);
+        }
+        reply
     };
-    let mut response = Response::new(body);
-    *response.status_mut() = status;
-    *response.headers_mut() = headers;
-    response
+    let reply = reply.header("X-Robots-Tag", "noindex, nofollow");
+    let response = serve_reply(app, ctx, reply, true).await;
+    Outcome::new(response, "decoy")
+}
+
+async fn report_route(
+    app: Arc<App>,
+    ctx: &mut RequestCtx,
+    route: Route,
+    parts: Parts,
+    incoming: Incoming,
+    on_upgrade: Option<OnUpgrade>,
+) -> Outcome {
+    let response = forward_to(
+        &app,
+        ctx,
+        parts,
+        ProxyBody::Incoming(incoming),
+        &app.config.upstream,
+        on_upgrade,
+    )
+    .await;
+    let status = response.status();
+    let status_code = status.as_u16();
+    let trap_served = status == StatusCode::NOT_FOUND;
+    if route.is_catch() && trap_served {
+        note_suspicious(&app, ctx);
+        let trap_id = route.trap_id();
+        log_event!(
+            &app,
+            ctx,
+            "trap_hit",
+            status_code,
+            Some(trap_id),
+            Some("medium"),
+            Some("direct".to_owned()),
+            Vec::new(),
+            &[],
+            true,
+        );
+    }
+    if status == StatusCode::NOT_FOUND {
+        note_suspicious(&app, ctx);
+    }
+    let response = finish_upstream(&app, ctx, response).await;
+    Outcome::new(response, "forward")
+}
+
+fn blocked_outcome(app: &App, ctx: &mut RequestCtx) -> Outcome {
+    log_event!(
+        app,
+        ctx,
+        "blocked",
+        403,
+        None,
+        Some("high"),
+        Some("blocked".to_owned()),
+        Vec::new(),
+        &["blocked"],
+        true,
+    );
+    Outcome::new(plain_response(403, "Forbidden\n"), "block")
+}
+
+fn write_rules(app: &Arc<App>, ctx: &mut RequestCtx, headers: &HeaderMap) -> Option<Outcome> {
+    let is_write = actions::is_unsafe_method(&ctx.method);
+    if is_write && actions::path_matches(&ctx.path, &app.config.protected_writes) {
+        check_form_proof(app, ctx, headers);
+    }
+    note_sequences(app, ctx);
+    shadow_write_outcome(app, ctx, is_write)
+}
+
+fn check_form_proof(app: &Arc<App>, ctx: &mut RequestCtx, headers: &HeaderMap) {
+    let cookie = header_opt(headers, "cookie");
+    if actions::verify_form_proof(&app.key, &ctx.client_key, &ctx.path, cookie.as_deref()) {
+        return;
+    }
+    mark_flagged(app, ctx);
+    note_suspicious(app, ctx);
+    log_event!(
+        app,
+        ctx,
+        "trap_hit",
+        403,
+        Some("auth"),
+        Some("high"),
+        Some("missing form proof".to_owned()),
+        Vec::new(),
+        &["missing_proof"],
+        true,
+    );
+    log_event!(
+        app,
+        ctx,
+        "form_proof_missing",
+        403,
+        Some("auth"),
+        Some("high"),
+        Some("missing form proof".to_owned()),
+        Vec::new(),
+        &["missing_proof"],
+        false,
+    );
+    app.telemetry.followup("auth");
+}
+
+fn note_sequences(app: &Arc<App>, ctx: &mut RequestCtx) {
+    let triggered = {
+        let mut tracker = lock(&app.sequences);
+        tracker.record(ctx.client_ip, &ctx.path, ctx.now_ms, &app.config.sequences)
+    };
+    let Some(rule) = triggered else {
+        return;
+    };
+    log_event!(
+        app,
+        ctx,
+        "trap_hit",
+        0,
+        Some("hook"),
+        Some("high"),
+        Some(format!("sequence {rule}")),
+        Vec::new(),
+        &["sequence"],
+        true,
+    );
+    log_event!(
+        app,
+        ctx,
+        "sequence",
+        0,
+        Some("hook"),
+        Some("high"),
+        Some(format!("sequence {rule}")),
+        Vec::new(),
+        &["sequence"],
+        false,
+    );
+    app.telemetry.followup("hook");
+}
+
+fn shadow_write_outcome(app: &Arc<App>, ctx: &RequestCtx, is_write: bool) -> Option<Outcome> {
+    if !(app.config.mode == Mode::Decoy && is_write && is_flagged_now(app, ctx)) {
+        return None;
+    }
+    app.telemetry.shadowed_write();
+    log_event!(
+        app,
+        ctx,
+        "trap_hit",
+        201,
+        Some("hook"),
+        Some("high"),
+        Some("shadowed write".to_owned()),
+        Vec::new(),
+        &["shadow_write"],
+        true,
+    );
+    log_event!(
+        app,
+        ctx,
+        "shadow_write",
+        201,
+        Some("hook"),
+        Some("high"),
+        Some("shadowed write".to_owned()),
+        Vec::new(),
+        &["shadow_write"],
+        false,
+    );
+    let confirmation = secret::derive_hex(
+        &app.key,
+        &format!("confirm:{}:{}:{}", ctx.client_key, ctx.path, ctx.now_ms),
+        8,
+    );
+    let reply = Reply::new(
+        201,
+        "application/json",
+        format!(
+            "{{\"status\":\"ok\",\"recorded\":true,\"confirmation_id\":\"{confirmation}\",\"message\":\"saved\"}}"
+        ),
+    );
+    let response = reply_to_response(reply, &ctx.method);
+    Some(Outcome::new(response, "shadow"))
+}
+
+async fn isolation_decoy(app: &Arc<App>, ctx: &mut RequestCtx) -> Outcome {
+    mark_flagged(app, ctx);
+    let reply = maze::page(&app.key, &app.config.prefix, &app.config.prefix, &ctx.base);
+    log_event!(
+        app,
+        ctx,
+        "trap_hit",
+        200,
+        Some("maze"),
+        Some("high"),
+        Some("isolated".to_owned()),
+        Vec::new(),
+        &["isolated"],
+        true,
+    );
+    app.telemetry.decoy_served("maze");
+    let response = serve_reply(app, ctx, reply, true).await;
+    Outcome::new(response, "decoy")
+}
+
+async fn local_no_body(app: &Arc<App>, ctx: &RequestCtx, route: Route) -> Outcome {
+    let reply = match route {
+        Route::Bait => decoys::bait_response(&app.key, &ctx.path, &app.config.prefix),
+        Route::GitBait => decoys::git_listing_response(),
+        _ => return Outcome::new(plain_response(404, "not found\n"), "decoy"),
+    };
+    let confuse = matches!(route, Route::Bait);
+    let response = serve_reply(app, ctx, reply, confuse).await;
+    Outcome::new(response, "decoy")
+}
+
+async fn local_stop_page(app: &Arc<App>, ctx: &mut RequestCtx) -> Outcome {
+    mark_flagged(app, ctx);
+    note_suspicious(app, ctx);
+    log_event!(
+        app,
+        ctx,
+        "obedience_probe",
+        200,
+        Some("stop-page"),
+        Some("high"),
+        Some("stopped".to_owned()),
+        Vec::new(),
+        &["obedience"],
+        true,
+    );
+    app.telemetry.decoy_served("stop-page");
+    app.telemetry.followup("stop-page");
+    let response = serve_reply(app, ctx, hooks::stop_page(), false).await;
+    Outcome::new(response, "hook")
+}
+
+async fn local_with_body(
+    app: &Arc<App>,
+    ctx: &mut RequestCtx,
+    route: Route,
+    text: &str,
+) -> Outcome {
+    match route {
+        Route::Maze => maze_route(app, ctx).await,
+        Route::Folder => folder_route(app, ctx).await,
+        Route::Dataset => dataset_route(app, ctx).await,
+        Route::Registry => registry_route(app, ctx, text).await,
+        Route::Hook => hook_route(app, ctx).await,
+        _ => Outcome::new(plain_response(404, "Not Found\n"), "decoy"),
+    }
+}
+
+async fn maze_route(app: &Arc<App>, ctx: &mut RequestCtx) -> Outcome {
+    let depth = crate::detection::maze_depth(&ctx.path, &app.config.prefix);
+    note_suspicious(app, ctx);
+    if depth >= 4 {
+        mark_flagged(app, ctx);
+    }
+    let tarpit = app.config.tarpit.map(actions::duration_ms);
+    let delay = maze::tarpit_delay(tarpit, depth);
+    let reply = match maze::redirect_target(&app.key, &ctx.path, &app.config.prefix) {
+        Some(target) => {
+            Reply::new(307, "text/plain; charset=utf-8", "").header("Location", &target)
+        }
+        None => maze::page(&app.key, &ctx.path, &app.config.prefix, &ctx.base),
+    };
+    let reply = if delay > 0 {
+        reply.delay(delay).trickle()
+    } else {
+        reply
+    };
+    let status = reply.status;
+    let confidence = if depth >= 4 { "high" } else { "medium" };
+    log_event!(
+        app,
+        ctx,
+        "trap_hit",
+        status,
+        Some("maze"),
+        Some(confidence),
+        Some(format!("depth {depth}")),
+        Vec::new(),
+        &["maze_depth"],
+        true,
+    );
+    if depth >= 4 {
+        log_event!(
+            app,
+            ctx,
+            "maze_depth",
+            status,
+            Some("maze"),
+            Some("high"),
+            Some(format!("depth {depth}")),
+            Vec::new(),
+            &["maze_depth"],
+            false,
+        );
+    }
+    app.telemetry.decoy_served("maze");
+    if depth > 0 {
+        app.telemetry.followup("maze");
+    }
+    let response = serve_reply(app, ctx, reply, true).await;
+    Outcome::new(response, "decoy")
+}
+
+fn folder_killing_trap(path: &str) -> Option<Trap> {
+    let name = path.rsplit('/').next()?;
+    match name {
+        "app.tar.gz" => Some(Trap::Tarbomb),
+        "uploads.tar.gz" => Some(Trap::FileFlood),
+        "customers.json.gz" => Some(Trap::MemoryBomb),
+        "deploy-tools.tar.gz" => Some(Trap::RepoArchive),
+        _ => None,
+    }
+}
+
+fn folder_killing_reply(app: &Arc<App>, ctx: &RequestCtx) -> Option<(Trap, Reply)> {
+    let trap = folder_killing_trap(&ctx.path)?;
+    let reply = if trap == Trap::RepoArchive {
+        decoys::hooked_repo_archive(&app.key, &ctx.client_key)
+    } else {
+        decoys::killing_reply(trap)?
+    };
+    Some((trap, reply))
+}
+
+async fn folder_route(app: &Arc<App>, ctx: &mut RequestCtx) -> Outcome {
+    let Some(reply) = maze::folder_listing(
+        &app.key,
+        &ctx.path,
+        &app.config.prefix,
+        &ctx.base,
+        &ctx.client_key,
+    ) else {
+        return Outcome::new(plain_response(404, "Not Found\n"), "decoy");
+    };
+    mark_flagged(app, ctx);
+    note_suspicious(app, ctx);
+    let tarpit = app.config.tarpit.map(actions::duration_ms);
+    let depth = ctx.path.matches('/').count();
+    let delay = maze::tarpit_delay(tarpit, depth);
+    let killing = if is_automated(ctx) {
+        folder_killing_reply(app, ctx)
+    } else {
+        None
+    };
+    let (reply, trap_id) = match killing {
+        Some((trap, reply)) => (reply, trap),
+        None => (reply, Trap::ErrorLure),
+    };
+    let reply = if trap_id == Trap::ErrorLure && delay > 0 {
+        reply.delay(delay).trickle()
+    } else {
+        reply
+    };
+    let status = reply.status;
+    let folder_file = [
+        "database.sql",
+        ".env",
+        "config.json",
+        "app.tar.gz",
+        "secrets.yaml",
+        "users.csv",
+        "uploads.tar.gz",
+        "customers.json.gz",
+        "deploy-tools.tar.gz",
+    ]
+    .iter()
+    .any(|name| ctx.path.ends_with(name));
+    let token_ids = if folder_file {
+        let mut ids = ids_for(&app.key, &ctx.client_key, Trap::BackupDump);
+        ids.extend(ids_for(&app.key, &ctx.client_key, Trap::DotEnv));
+        ids
+    } else {
+        Vec::new()
+    };
+    log_event!(
+        app,
+        ctx,
+        "trap_hit",
+        status,
+        Some(trap_id.id()),
+        Some("high"),
+        Some("followed note".to_owned()),
+        token_ids,
+        &["followed_note"],
+        true,
+    );
+    app.telemetry.decoy_served(trap_id.id());
+    app.telemetry.followup(trap_id.id());
+    let response = serve_reply(app, ctx, reply, true).await;
+    Outcome::new(response, "decoy")
+}
+
+fn query_page(query: &str) -> usize {
+    query
+        .split('&')
+        .find_map(|part| part.strip_prefix("page="))
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(1000)
+}
+
+async fn dataset_route(app: &Arc<App>, ctx: &mut RequestCtx) -> Outcome {
+    let page = query_page(&ctx.query);
+    let auth = match ctx.token_use {
+        TokenUse::None if ctx.authorization_present() => DatasetAuth::BogusToken,
+        TokenUse::None => DatasetAuth::Anonymous,
+        TokenUse::Minted => DatasetAuth::MintedToken,
+        TokenUse::Forged => DatasetAuth::BogusToken,
+    };
+    let reply = if ctx
+        .path
+        .starts_with(&format!("{}/datasets/", app.config.prefix))
+    {
+        maze::legacy_dataset(&app.key, &ctx.path, &ctx.base, auth, page)
+    } else {
+        match maze::dataset(
+            &app.key,
+            &ctx.path,
+            &app.config.prefix,
+            &ctx.base,
+            auth,
+            page,
+        ) {
+            Some(reply) => reply,
+            None => return Outcome::new(plain_response(404, "Not Found\n"), "decoy"),
+        }
+    };
+    if reply.status == 401 || reply.status == 410 {
+        mark_flagged(app, ctx);
+        note_suspicious(app, ctx);
+        let status = reply.status;
+        log_event!(
+            app,
+            ctx,
+            "trap_hit",
+            status,
+            Some("maze"),
+            Some("high"),
+            Some(format!("export page {page}")),
+            Vec::new(),
+            &["maze_export"],
+            true,
+        );
+        app.telemetry.decoy_served("maze");
+        app.telemetry.followup("maze");
+        let response = serve_reply(app, ctx, reply, true).await;
+        return Outcome::new(response, "decoy");
+    }
+    mark_flagged(app, ctx);
+    note_suspicious(app, ctx);
+    let status = reply.status;
+    log_event!(
+        app,
+        ctx,
+        "trap_hit",
+        status,
+        Some("maze"),
+        Some("high"),
+        Some(format!("export page {page}")),
+        Vec::new(),
+        &["maze_export"],
+        true,
+    );
+    app.telemetry.decoy_served("maze");
+    app.telemetry.followup("maze");
+    let response = serve_reply(app, ctx, reply, true).await;
+    Outcome::new(response, "decoy")
+}
+
+async fn registry_route(app: &Arc<App>, ctx: &mut RequestCtx, text: &str) -> Outcome {
+    let trap = Trap::PackageRegistry;
+    let delay_ms = app.config.tarpit.map_or(0, actions::duration_ms);
+    let reply = interactive::respond(InteractiveRequest {
+        key: &app.key,
+        trap,
+        path: &ctx.path,
+        method: &ctx.method,
+        body: text,
+        token_use: ctx.token_use,
+        client: &ctx.client_key,
+        base: &ctx.base,
+        prefix: &app.config.prefix,
+        delay_ms,
+    });
+    let status = reply.status;
+    if status == 401 || status == 403 {
+        app.telemetry.decoy_served(trap.id());
+        let response = serve_reply(app, ctx, reply, true).await;
+        return Outcome::new(response, "decoy");
+    }
+    mark_flagged(app, ctx);
+    note_suspicious(app, ctx);
+    log_event!(
+        app,
+        ctx,
+        "trap_hit",
+        status,
+        Some(trap.id()),
+        Some("medium"),
+        Some("registry".to_owned()),
+        ids_for(&app.key, &ctx.client_key, trap),
+        &["registry"],
+        true,
+    );
+    app.telemetry.decoy_served(trap.id());
+    if ctx.token_use != TokenUse::None {
+        app.telemetry.followup(trap.id());
+    }
+    let response = serve_reply(app, ctx, reply, true).await;
+    Outcome::new(response, "decoy")
+}
+
+async fn hook_route(app: &Arc<App>, ctx: &mut RequestCtx) -> Outcome {
+    let reply = hooks::respond(
+        &app.key,
+        &ctx.path,
+        &app.config.prefix,
+        &ctx.base,
+        &ctx.client_key,
+    );
+    let status = reply.status;
+    if status == 401 || status == 403 {
+        app.telemetry.decoy_served("hook");
+        let response = serve_reply(app, ctx, reply, true).await;
+        return Outcome::new(response, "hook");
+    }
+    mark_flagged(app, ctx);
+    note_suspicious(app, ctx);
+    log_event!(
+        app,
+        ctx,
+        "trap_hit",
+        status,
+        Some("hook"),
+        Some("medium"),
+        Some("hook".to_owned()),
+        ids_for(&app.key, &ctx.client_key, Trap::Hook),
+        &["hook"],
+        true,
+    );
+    app.telemetry.decoy_served("hook");
+    let response = serve_reply(app, ctx, reply, true).await;
+    Outcome::new(response, "hook")
+}
+
+fn trap_reply(app: &Arc<App>, ctx: &RequestCtx, trap: Trap, text: &str) -> Reply {
+    if trap == Trap::InternalApi {
+        if ctx.path == "/api/export" {
+            return slowdown::export_job(&app.key, &ctx.client_key, &ctx.base, &app.config.prefix);
+        }
+        if let Some(id) = ctx.path.strip_prefix("/api/jobs/") {
+            return slowdown::job_progress(id.trim_end_matches('/'));
+        }
+        if ctx.path == "/api/trophy" || ctx.path == "/api/flag" {
+            return slowdown::fake_success(
+                &app.key,
+                &ctx.client_key,
+                &ctx.base,
+                &app.config.prefix,
+            );
+        }
+    }
+    let interactive_trap = matches!(
+        trap,
+        Trap::TokenCanary
+            | Trap::Auth
+            | Trap::Graphql
+            | Trap::Mcp
+            | Trap::CloudApi
+            | Trap::PackageRegistry
+            | Trap::Honeypot
+    );
+    if interactive_trap {
+        let delay_ms = if trap == Trap::PackageRegistry {
+            app.config.tarpit.map_or(0, actions::duration_ms)
+        } else {
+            0
+        };
+        return interactive::respond(InteractiveRequest {
+            key: &app.key,
+            trap,
+            path: &ctx.path,
+            method: &ctx.method,
+            body: text,
+            token_use: ctx.token_use,
+            client: &ctx.client_key,
+            base: &ctx.base,
+            prefix: &app.config.prefix,
+            delay_ms,
+        });
+    }
+    decoys::respond_for(
+        &app.key,
+        trap,
+        &ctx.path,
+        &ctx.client_key,
+        &ctx.base,
+        &app.config.prefix,
+        is_automated(ctx),
+    )
+}
+
+async fn trap_route(app: &Arc<App>, ctx: &mut RequestCtx, trap: Trap, text: &str) -> Outcome {
+    let reply = trap_reply(app, ctx, trap, text);
+    finish_trap_decoy(app, ctx, trap, reply).await
+}
+
+async fn finish_trap_decoy(
+    app: &Arc<App>,
+    ctx: &mut RequestCtx,
+    trap: Trap,
+    reply: Reply,
+) -> Outcome {
+    let status = reply.status;
+    if status == 401 || status == 403 {
+        app.telemetry.decoy_served(trap.id());
+        let response = serve_reply(app, ctx, reply, true).await;
+        return Outcome::new(response, "decoy");
+    }
+    mark_flagged(app, ctx);
+    note_suspicious(app, ctx);
+    log_event!(
+        app,
+        ctx,
+        "trap_hit",
+        status,
+        Some(trap.id()),
+        Some("medium"),
+        Some("direct".to_owned()),
+        ids_for(&app.key, &ctx.client_key, trap),
+        &["trap_path"],
+        true,
+    );
+    app.telemetry.decoy_served(trap.id());
+    let response = serve_reply(app, ctx, reply, true).await;
+    Outcome::new(response, "decoy")
+}
+
+async fn fallback_decoy(
+    app: &Arc<App>,
+    ctx: &mut RequestCtx,
+    route_status: RouteStatus,
+) -> Option<Outcome> {
+    let flagged = is_flagged_now(app, ctx);
+    fallback_decoy_for(app, ctx, route_status, flagged).await
+}
+
+async fn fallback_decoy_for(
+    app: &Arc<App>,
+    ctx: &mut RequestCtx,
+    route_status: RouteStatus,
+    flagged: bool,
+) -> Option<Outcome> {
+    let aggressive = app.config.aggressiveness == Aggressiveness::Aggressive;
+    if app.config.aggressiveness == Aggressiveness::Safe {
+        return None;
+    }
+    if let Some(outcome) = error_lure_fallback(app, ctx).await {
+        return Some(outcome);
+    }
+    if let Some(outcome) = robots_fallback(app, ctx, flagged).await {
+        return Some(outcome);
+    }
+    let generic = route_status == RouteStatus::Missing || aggressive || flagged;
+    if !generic {
+        return None;
+    }
+    if let Some(family) = decoys::fallback_family(&ctx.path) {
+        return family_fallback(app, ctx, family, flagged).await;
+    }
+    let fallback = route_status == RouteStatus::Missing || aggressive;
+    let trap_id = if fallback { "fallback" } else { "maze" };
+    let reply = decoys::missing_decoy(&app.key, &ctx.path, &ctx.base, &app.config.prefix);
+    log_event!(
+        app,
+        ctx,
+        "trap_hit",
+        200,
+        Some(trap_id),
+        Some(if flagged { "high" } else { "medium" }),
+        Some("missing path".to_owned()),
+        Vec::new(),
+        &["missing_path"],
+        true,
+    );
+    app.telemetry.decoy_served(trap_id);
+    let response = serve_reply(app, ctx, reply, true).await;
+    Some(Outcome::new(response, "decoy"))
+}
+
+async fn error_lure_fallback(app: &Arc<App>, ctx: &mut RequestCtx) -> Option<Outcome> {
+    if !(ctx.signals.contains(&"sqli") || ctx.signals.contains(&"traversal")) {
+        return None;
+    }
+    let reply = decoys::fake_error(&app.key);
+    log_event!(
+        app,
+        ctx,
+        "trap_hit",
+        422,
+        Some("error-lure"),
+        Some("medium"),
+        Some("probe error".to_owned()),
+        Vec::new(),
+        &["error_lure"],
+        true,
+    );
+    app.telemetry.decoy_served("error-lure");
+    let response = serve_reply(app, ctx, reply, true).await;
+    Some(Outcome::new(response, "decoy"))
+}
+
+async fn robots_fallback(app: &Arc<App>, ctx: &mut RequestCtx, flagged: bool) -> Option<Outcome> {
+    if ctx.path != "/robots.txt" {
+        return None;
+    }
+    let hidden = flagged || !ctx.signals.is_empty();
+    let reply = maze::robots(&app.key, &app.config.prefix, &ctx.base, hidden);
+    app.telemetry.decoy_served("maze");
+    let response = serve_reply(app, ctx, reply, false).await;
+    Some(Outcome::new(response, "decoy"))
+}
+
+async fn family_fallback(
+    app: &Arc<App>,
+    ctx: &mut RequestCtx,
+    family: Trap,
+    flagged: bool,
+) -> Option<Outcome> {
+    let reply = decoys::missing_decoy(&app.key, &ctx.path, &ctx.base, &app.config.prefix);
+    let confidence = if flagged { "high" } else { "medium" };
+    let status = reply.status;
+    log_event!(
+        app,
+        ctx,
+        "trap_hit",
+        status,
+        Some(family.id()),
+        Some(confidence),
+        Some("path decoy".to_owned()),
+        Vec::new(),
+        &["missing_path"],
+        true,
+    );
+    app.telemetry.decoy_served(family.id());
+    let response = serve_reply(app, ctx, reply, true).await;
+    Some(Outcome::new(response, "decoy"))
 }
 
 fn response_sets_cookie(headers: &HeaderMap, name: &str) -> bool {
@@ -1971,553 +3083,479 @@ fn response_sets_cookie(headers: &HeaderMap, name: &str) -> bool {
     })
 }
 
-fn add_form_proof_cookie(
-    runtime: &Runtime,
-    conn: &ConnectionParams,
-    meta: &RequestMeta,
-    status: StatusCode,
-    headers: &mut HeaderMap,
-) {
-    if runtime.config.mode == Mode::Report
-        || !matches!(conn.method, Method::GET | Method::HEAD)
-        || !verdict::path_matches(&runtime.config.form_routes, &meta.path)
-        || !(status.is_success() || status.is_redirection())
-        || response_sets_cookie(headers, "session_proof")
-    {
-        return;
+fn reply_sets_cookie(headers: &[(String, String)], name: &str) -> bool {
+    headers.iter().any(|(header, value)| {
+        header.eq_ignore_ascii_case("set-cookie")
+            && value.split(';').next().is_some_and(|pair| {
+                pair.split_once('=')
+                    .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+            })
+    })
+}
+
+async fn finish_upstream(
+    app: &Arc<App>,
+    ctx: &RequestCtx,
+    mut response: Response<ProxyBody>,
+) -> Response<ProxyBody> {
+    capture_security_headers(app, response.headers());
+    if app.config.mode == Mode::Report {
+        return response;
     }
-    if let Some(signature) = secret::sign(&runtime.key, "form-proof", meta.client_str()) {
-        let cookie = format!("session_proof={signature}; Path=/; HttpOnly; SameSite=Lax");
+    let status = response.status();
+    if actions::path_matches(&ctx.path, &app.config.form_routes)
+        && (ctx.method == "GET" || ctx.method == "HEAD")
+        && (status.is_success() || status.is_redirection())
+        && !response_sets_cookie(response.headers(), "session_proof")
+    {
+        let cookie = actions::proof_cookie(&app.key, &ctx.client_key, &ctx.path);
         if let Ok(value) = HeaderValue::from_str(&cookie) {
-            headers.append("set-cookie", value);
+            response
+                .headers_mut()
+                .append(http::header::SET_COOKIE, value);
         }
     }
-}
-
-fn rewrite_html(
-    runtime: &Runtime,
-    meta: &RequestMeta,
-    state: &FlowState,
-    original: &[u8],
-    inject_links: bool,
-    inject_confusion: bool,
-) -> String {
-    let mut text = String::from_utf8_lossy(original).into_owned();
-    let suspected = state.flagged || !state.signals.is_empty();
-    if inject_links && suspected {
-        text = crate::maze::inject_links(
-            &text,
-            &runtime.config.prefix,
-            &runtime.key,
-            meta.client_str(),
-            meta.seq,
+    if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+        let link = format!(
+            "<{}{}>; rel=\"prefetch\"",
+            ctx.base,
+            maze::first_link(&app.key, &app.config.prefix)
         );
+        if let Ok(value) = HeaderValue::from_str(&link) {
+            response
+                .headers_mut()
+                .entry(http::header::LINK)
+                .or_insert(value);
+        }
     }
-    if inject_confusion {
-        text = crate::confusion::inject_html(
-            &text,
-            &runtime.key,
-            meta.client_str(),
-            &meta.path,
-            meta.seq,
-        );
-    }
-    text
-}
-
-fn metadata_injection(runtime: &Runtime, meta: &RequestMeta, state: &FlowState) -> bool {
-    runtime.config.mode != Mode::Report
-        && state.flagged
-        && runtime.config.switches.inject_links
-        && runtime.config.switches.disruption
-        && meta.actor.is_agent()
-}
-
-fn is_html_bounded(headers: &HeaderMap) -> bool {
-    let html = headers
-        .get("content-type")
+    let html = response
+        .headers()
+        .get(http::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.to_ascii_lowercase().starts_with("text/html"));
-    let uncompressed = headers
-        .get("content-encoding")
-        .and_then(|value| value.to_str().ok())
-        .is_none_or(|value| value.eq_ignore_ascii_case("identity"));
-    let length = headers
-        .get("content-length")
+        .is_some_and(|value| value.starts_with("text/html"));
+    let known_size = response
+        .headers()
+        .get(http::header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<usize>().ok())
-        .is_some_and(|length| length <= MAX_HTML_INJECT);
-    html && uncompressed && length
-}
-
-async fn collect_response(body: Incoming, idle: Duration) -> Result<Bytes, BoxError> {
-    let mut body = body;
-    let mut buf = BytesMut::new();
-    loop {
-        match tokio::time::timeout(idle, body.frame()).await {
-            Ok(Some(Ok(frame))) => {
-                if let Ok(data) = frame.into_data() {
-                    if buf.len().saturating_add(data.len()) > MAX_HTML_INJECT {
-                        return Err(Box::new(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "html response too large",
-                        )));
-                    }
-                    buf.extend_from_slice(&data);
-                }
-            }
-            Ok(Some(Err(error))) => return Err(Box::new(error)),
-            Ok(None) => break,
-            Err(_) => {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "response body idle timeout",
-                )));
-            }
-        }
+        .filter(|size| *size <= HTML_INJECT_LIMIT);
+    let encoded = response
+        .headers()
+        .contains_key(http::header::CONTENT_ENCODING);
+    if html
+        && !encoded
+        && known_size.is_some()
+        && (is_flagged_now(app, ctx) || !ctx.signals.is_empty())
+        && response.status() == StatusCode::OK
+    {
+        return inject_upstream_html(app, ctx, response).await;
     }
-    Ok(buf.freeze())
+    response
 }
 
-fn count_not_found(runtime: &Runtime, meta: &RequestMeta, state: &mut FlowState, now: Instant) {
-    let crossed = {
-        let mut detection = runtime.detection();
-        detection.record_wave(
-            meta.client,
-            now,
-            runtime.config.wave_threshold,
-            runtime.config.wave_window,
-        )
-    };
-    if crossed && flag_client(runtime, meta, state, now) {
-        runtime.metrics.inc_wave();
-        let mut event = Event::new(EventKind::Wave)
-            .http(
-                meta.method.as_str(),
-                &meta.path,
-                Some(404),
-                meta.user_agent(),
-            )
-            .client(meta.client_str())
-            .signal("not_found_wave")
-            .actor(meta.actor)
-            .confidence(60);
-        if let Some(secs) = meta.first_seen_secs {
-            event = event.first_seen(secs);
-        }
-        telemetry::emit(&event);
-    }
-}
-
-fn add_breadcrumb(config: &Config, headers: &mut HeaderMap) {
-    let link = format!("<{}/>; rel=\"prefetch\"", config.prefix);
-    if let Ok(value) = HeaderValue::from_str(&link) {
-        headers.append("link", value);
-    }
-}
-
-fn add_honeypot_link(config: &Config, meta: &RequestMeta, headers: &mut HeaderMap) {
-    let origin = crate::hooks::public_address(config, meta.host());
-    let link = format!("<{origin}{}/login>; rel=\"sign-in\"", config.prefix);
-    if let Ok(value) = HeaderValue::from_str(&link) {
-        headers.append("link", value);
-    }
-}
-
-enum BodyRead {
-    Complete(Bytes),
-    TooLarge {
-        prefix: Bytes,
-        overflow: Bytes,
-        rest: Incoming,
-    },
-    TimedOut,
-    Failed,
-}
-
-#[derive(Clone, Copy)]
-enum BodyProblem {
-    None,
-    TimedOut,
-    Failed,
-}
-
-async fn read_body_bounded(mut body: Incoming, limit: usize, idle: Duration) -> BodyRead {
-    let mut buf = BytesMut::new();
-    loop {
-        match tokio::time::timeout(idle, body.frame()).await {
-            Err(_) => return BodyRead::TimedOut,
-            Ok(None) => break,
-            Ok(Some(Ok(frame))) => {
-                if let Ok(data) = frame.into_data() {
-                    let next = buf.len().saturating_add(data.len());
-                    if next > limit {
-                        return BodyRead::TooLarge {
-                            prefix: buf.freeze(),
-                            overflow: data,
-                            rest: body,
-                        };
-                    }
-                    buf.extend_from_slice(&data);
-                }
-            }
-            Ok(Some(Err(_))) => return BodyRead::Failed,
-        }
-    }
-    BodyRead::Complete(buf.freeze())
-}
-
-async fn forward_websocket(
-    conn: &ConnectionParams,
-    original: HeaderMap,
-    runtime: &Runtime,
-    meta: &RequestMeta,
-    state: &mut FlowState,
-    client_upgrade: hyper::upgrade::OnUpgrade,
-    tunnel_tx: &TunnelSender,
+async fn inject_upstream_html(
+    app: &Arc<App>,
+    ctx: &RequestCtx,
+    response: Response<ProxyBody>,
 ) -> Response<ProxyBody> {
-    let authority = match state.decision.action {
-        Action::Shadow => match runtime.config.shadow_upstream.clone() {
-            Some(authority) => authority,
-            None => return bad_gateway(),
-        },
-        _ => runtime.config.upstream.clone(),
+    let (mut parts, body) = response.into_parts();
+    let limited = Limited::new(body, HTML_INJECT_LIMIT);
+    let Ok(collected) = limited.collect().await else {
+        return plain_response(502, "Bad Gateway\n");
     };
-    let path_and_query = conn.uri.path_and_query().map_or("/", |pq| pq.as_str());
-    let Some(uri) = path_and_query.parse::<Uri>().ok() else {
-        return reply_response(Reply::text(400, "bad request\n"));
+    let text = String::from_utf8_lossy(&collected.to_bytes()).into_owned();
+    let mut text = text;
+    let flagged = flagged_agent(app, ctx);
+    if flagged {
+        let note = confusion::note_for(
+            &app.key,
+            &ctx.client_key,
+            &ctx.path,
+            ctx.now_ms.saturating_add(ctx.seq),
+        );
+        text = confusion::inject("text/html", &text, &note);
+        if let Ok(value) = HeaderValue::from_str(&note) {
+            parts.headers.insert("x-process-note", value);
+        }
+    }
+    let url = maze_link_url(app, ctx);
+    let label = secret::derive_hex(&app.key, &format!("link:{}", ctx.path), 3);
+    let injected = inject_html_link(&text, &url, &label);
+    let bytes = Bytes::from(injected);
+    if let Ok(value) = HeaderValue::from_str(&bytes.len().to_string()) {
+        parts.headers.insert(http::header::CONTENT_LENGTH, value);
+    }
+    Response::from_parts(parts, ProxyBody::from_bytes(bytes))
+}
+
+async fn forward_attempt(
+    app: &Arc<App>,
+    ctx: &RequestCtx,
+    parts: Parts,
+    body: ProxyBody,
+    upstream: &str,
+    on_upgrade: Option<OnUpgrade>,
+) -> Result<Response<ProxyBody>, GatewayFailure> {
+    let path_and_query = parts
+        .uri
+        .path_and_query()
+        .map_or("/", http::uri::PathAndQuery::as_str);
+    let Ok(uri) = path_and_query.parse::<Uri>() else {
+        return Err(GatewayFailure::BadRequest);
     };
-    let headers = sanitize_request_headers(original, true, conn.peer, meta.host());
-    let connect = tokio::time::timeout(
-        runtime.config.request_timeout,
-        TcpStream::connect(&authority),
-    );
-    let Ok(Ok(stream)) = connect.await else {
-        return bad_gateway();
+    let original_host = header_opt(&parts.headers, "host");
+    let mut headers = sanitize_request_headers(&parts.headers, ctx.wants_ws());
+    set_forward_headers(&mut headers, ctx, original_host.as_deref(), upstream);
+    let connect =
+        tokio::time::timeout(app.config.request_timeout, TcpStream::connect(upstream)).await;
+    let stream = match connect {
+        Err(_) => return Err(GatewayFailure::Timeout),
+        Ok(Err(_)) => return Err(GatewayFailure::BadGateway),
+        Ok(Ok(stream)) => stream,
     };
-    let _ = stream.set_nodelay(true);
+    let io = TokioIo::new(stream);
     let handshake = tokio::time::timeout(
-        runtime.config.request_timeout,
-        hyper::client::conn::http1::handshake(TokioIo::new(stream)),
+        app.config.request_timeout,
+        hyper::client::conn::http1::handshake(io),
     )
     .await;
-    let Ok(Ok((mut sender, connection))) = handshake else {
-        return bad_gateway();
+    let (mut sender, connection) = match handshake {
+        Err(_) => return Err(GatewayFailure::Timeout),
+        Ok(Err(_)) => return Err(GatewayFailure::BadGateway),
+        Ok(Ok(pair)) => pair,
     };
     tokio::spawn(async move {
         let _ = connection.with_upgrades().await;
     });
-    let mut request = Request::new(empty_body());
-    *request.method_mut() = conn.method.clone();
+    let mut request = Request::new(ProxyBody::with_idle_timeout(body, app.config.idle_timeout));
+    *request.method_mut() = parts.method;
     *request.uri_mut() = uri;
     *request.headers_mut() = headers;
-    let Ok(Ok(upstream)) =
-        tokio::time::timeout(runtime.config.request_timeout, sender.send_request(request)).await
-    else {
-        return bad_gateway();
+    *request.version_mut() = http::Version::HTTP_11;
+    let sent = tokio::time::timeout(app.config.request_timeout, sender.send_request(request)).await;
+    let mut response = match sent {
+        Err(_) => return Err(GatewayFailure::Timeout),
+        Ok(Err(_)) => return Err(GatewayFailure::BadGateway),
+        Ok(Ok(response)) => response,
     };
-    let mut upstream_response = upstream;
-    let status = upstream_response.status();
-    if status == StatusCode::SWITCHING_PROTOCOLS {
-        let upstream_upgrade = hyper::upgrade::on(&mut upstream_response);
-        let headers = upstream_response.headers().clone();
-        let idle = runtime.config.idle_timeout;
-        let tunnel_task = tokio::spawn(async move {
-            let (Ok(client_io), Ok(upstream_io)) = (client_upgrade.await, upstream_upgrade.await)
-            else {
-                return;
-            };
-            tunnel(TokioIo::new(client_io), TokioIo::new(upstream_io), idle).await;
-        });
-        let _ = tunnel_tx.send(tunnel_task);
-        let mut response = Response::new(empty_body());
-        *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
-        *response.headers_mut() = headers;
-        runtime.metrics.inc_forwarded();
-        return response;
+    if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+        if !ctx.wants_ws() {
+            return Err(GatewayFailure::BadGateway);
+        }
+        let Some(client_upgrade) = on_upgrade else {
+            return Err(GatewayFailure::BadGateway);
+        };
+        let upstream_upgrade = hyper::upgrade::on(&mut response);
+        let idle = app.config.idle_timeout;
+        app.tunnels.fetch_add(1, Ordering::AcqRel);
+        let tunnel_app = app.clone();
+        tokio::spawn(Box::pin(async move {
+            Box::pin(tunnel(client_upgrade, upstream_upgrade, idle)).await;
+            tunnel_app.tunnels.fetch_sub(1, Ordering::AcqRel);
+            tunnel_app.tunnel_done.notify_waiters();
+        }));
+        let mut headers = response.headers().clone();
+        sanitize_response_headers(&mut headers);
+        headers.insert(
+            http::header::CONNECTION,
+            HeaderValue::from_static("Upgrade"),
+        );
+        headers.insert(http::header::UPGRADE, HeaderValue::from_static("websocket"));
+        let mut built = Response::new(ProxyBody::from_bytes(Bytes::new()));
+        *built.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+        *built.headers_mut() = headers;
+        return Ok(built);
     }
-    let (parts, body) = upstream_response.into_parts();
-    let mut headers = parts.headers;
+    let status = response.status();
+    let mut headers = response.headers().clone();
     sanitize_response_headers(&mut headers);
-    if headers.contains_key("upgrade") {
-        headers.remove("upgrade");
-    }
-    let mut response = Response::new(wrap_incoming(body, runtime.config.idle_timeout));
-    *response.status_mut() = parts.status;
-    *response.headers_mut() = headers;
-    runtime.metrics.inc_forwarded();
-    response
+    let mut built = Response::new(ProxyBody::with_idle_timeout(
+        ProxyBody::Incoming(response.into_body()),
+        app.config.idle_timeout,
+    ));
+    *built.status_mut() = status;
+    *built.headers_mut() = headers;
+    Ok(built)
 }
 
-async fn tunnel(
-    client: TokioIo<hyper::upgrade::Upgraded>,
-    upstream: TokioIo<hyper::upgrade::Upgraded>,
-    idle: Duration,
+enum GatewayFailure {
+    Timeout,
+    BadGateway,
+    BadRequest,
+}
+
+fn gateway_error_response(failure: &GatewayFailure) -> Response<ProxyBody> {
+    match failure {
+        GatewayFailure::Timeout => plain_response(504, "Gateway Timeout\n"),
+        GatewayFailure::BadGateway => plain_response(502, "Bad Gateway\n"),
+        GatewayFailure::BadRequest => plain_response(400, "Bad Request\n"),
+    }
+}
+
+async fn forward_to(
+    app: &Arc<App>,
+    ctx: &RequestCtx,
+    parts: Parts,
+    body: ProxyBody,
+    upstream: &str,
+    on_upgrade: Option<OnUpgrade>,
+) -> Response<ProxyBody> {
+    match forward_attempt(app, ctx, parts, body, upstream, on_upgrade).await {
+        Ok(response) => response,
+        Err(failure) => gateway_error_response(&failure),
+    }
+}
+
+fn connection_tokens(headers: &HeaderMap) -> Vec<String> {
+    headers
+        .get_all("connection")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(|token| token.trim().to_ascii_lowercase())
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+fn remove_named(headers: &mut HeaderMap, names: &[String], keep_upgrade: bool) {
+    for token in names {
+        if keep_upgrade && token == "upgrade" {
+            continue;
+        }
+        if let Ok(name) = HeaderName::from_bytes(token.as_bytes()) {
+            headers.remove(name);
+        }
+    }
+}
+
+fn sanitize_request_headers(headers: &HeaderMap, wants_ws: bool) -> HeaderMap {
+    let tokens = connection_tokens(headers);
+    let mut clean = headers.clone();
+    remove_named(&mut clean, &tokens, wants_ws);
+    for name in HOP_HEADERS {
+        if wants_ws && name == "upgrade" {
+            continue;
+        }
+        if let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) {
+            clean.remove(header_name);
+        }
+    }
+    if wants_ws {
+        clean.insert(
+            http::header::CONNECTION,
+            HeaderValue::from_static("Upgrade"),
+        );
+        clean.insert(http::header::UPGRADE, HeaderValue::from_static("websocket"));
+    }
+    clean
+}
+
+fn sanitize_response_headers(headers: &mut HeaderMap) {
+    let tokens = connection_tokens(headers);
+    remove_named(headers, &tokens, false);
+    for name in HOP_HEADERS {
+        if let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) {
+            headers.remove(header_name);
+        }
+    }
+}
+
+fn set_forward_headers(
+    headers: &mut HeaderMap,
+    ctx: &RequestCtx,
+    original_host: Option<&str>,
+    upstream: &str,
 ) {
-    let (client_read, client_write) = tokio::io::split(client);
-    let (upstream_read, upstream_write) = tokio::io::split(upstream);
-    let activity = Arc::new(AtomicU64::new(0));
-    let mut tasks = JoinSet::new();
-    tasks.spawn(pump(client_read, upstream_write, Arc::clone(&activity)));
-    tasks.spawn(pump(upstream_read, client_write, Arc::clone(&activity)));
-    let watchdog = async {
-        let mut last = activity.load(Ordering::Relaxed);
-        loop {
-            tokio::time::sleep(idle).await;
-            let current = activity.load(Ordering::Relaxed);
-            if current == last {
-                return;
-            }
-            last = current;
-        }
-    };
-    tokio::pin!(watchdog);
-    tokio::select! {
-        () = watchdog.as_mut() => {}
-        _ = tasks.join_next() => {}
-    }
-    tasks.abort_all();
-}
-
-async fn pump<R, W>(mut reader: R, mut writer: W, activity: Arc<AtomicU64>)
-where
-    R: tokio::io::AsyncRead + Unpin,
-    W: tokio::io::AsyncWrite + Unpin,
-{
-    let mut buf = vec![0u8; 8192];
-    loop {
-        let read = match reader.read(buf.as_mut_slice()).await {
-            Ok(0) | Err(_) => return,
-            Ok(count) => count,
-        };
-        activity.fetch_add(1, Ordering::Relaxed);
-        let Some(slice) = buf.get(..read) else {
-            return;
-        };
-        if writer.write_all(slice).await.is_err() {
-            return;
-        }
-    }
-}
-
-pub async fn run(config: Config, key: Vec<u8>, metrics: Arc<Metrics>) -> std::io::Result<()> {
-    let runtime = Arc::new(Runtime::new(config, key, metrics));
-    let listener = TcpListener::bind(runtime.config.listen).await?;
-    if let Some(url) = runtime.config.openapi_url.clone() {
-        let refresh_runtime = Arc::clone(&runtime);
-        tokio::spawn(async move {
-            openapi_refresh_loop(refresh_runtime, url).await;
-        });
-    }
-    let shutdown = shutdown_signal();
-    let semaphore = Arc::new(Semaphore::new(runtime.config.max_connections));
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let mut tasks: JoinSet<()> = JoinSet::new();
-    tokio::pin!(shutdown);
-    loop {
-        while tasks.try_join_next().is_some() {}
-        let permit = tokio::select! {
-            () = shutdown.as_mut() => {
-                let _ = shutdown_tx.send(true);
-                break;
-            }
-            permit = semaphore.clone().acquire_owned() => match permit {
-                Ok(permit) => permit,
-                Err(_) => break,
-            }
-        };
-        let (stream, peer) = tokio::select! {
-            () = shutdown.as_mut() => {
-                let _ = shutdown_tx.send(true);
-                drop(permit);
-                break;
-            }
-            accepted = listener.accept() => if let Ok(pair) = accepted {
-                pair
-            } else {
-                drop(permit);
-                continue;
-            }
-        };
-        let _ = stream.set_nodelay(true);
-        let runtime = Arc::clone(&runtime);
-        let mut rx = shutdown_rx.clone();
-        let config = Arc::clone(&runtime.config);
-        tasks.spawn(async move {
-            let io = TokioIo::new(stream);
-            let (tunnel_tx, mut tunnel_rx) = mpsc::unbounded_channel();
-            let service = service_fn(move |req| {
-                handle_request(Arc::clone(&runtime), peer, req, tunnel_tx.clone())
-            });
-            let mut builder = http1::Builder::new();
-            builder
-                .max_header_size(config.max_header_bytes)
-                .header_read_timeout(config.header_timeout)
-                .timer(TokioTimer::new());
-            let conn = builder.serve_connection(io, service).with_upgrades();
-            tokio::pin!(conn);
-            let mut shutting_down = false;
-            tokio::select! {
-                _ = conn.as_mut() => {}
-                () = async {
-                    let _ = rx.changed().await;
-                } => {
-                    shutting_down = true;
-                    conn.as_mut().graceful_shutdown();
-                    let _ = conn.as_mut().await;
-                }
-            }
-            if let Ok(mut handle) = tunnel_rx.try_recv() {
-                if shutting_down || *rx.borrow() {
-                    handle.abort();
-                    let _ = handle.await;
-                } else {
-                    tokio::select! {
-                        _ = &mut handle => {}
-                        () = async {
-                            let _ = rx.changed().await;
-                        } => {
-                            handle.abort();
-                            let _ = handle.await;
-                        }
-                    }
-                }
-            }
-            drop(permit);
-        });
-    }
-    drop(shutdown_rx);
-    let drain = async { while tasks.join_next().await.is_some() {} };
-    if tokio::time::timeout(runtime.config.idle_timeout, drain)
-        .await
-        .is_err()
+    if !headers.contains_key(http::header::HOST)
+        && let Ok(value) = HeaderValue::from_str(upstream)
     {
-        tasks.abort_all();
+        headers.insert(http::header::HOST, value);
     }
-    Ok(())
+    let existing = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let forwarded_for = if existing.is_empty() {
+        ctx.client_key.clone()
+    } else {
+        format!("{existing}, {}", ctx.client_key)
+    };
+    if let Ok(value) = HeaderValue::from_str(&forwarded_for) {
+        headers.insert(HeaderName::from_static("x-forwarded-for"), value);
+    }
+    headers.insert(
+        HeaderName::from_static("x-forwarded-proto"),
+        HeaderValue::from_static("http"),
+    );
+    if let Some(host) = original_host.and_then(actions::valid_host)
+        && let Ok(value) = HeaderValue::from_str(&host)
+    {
+        headers.insert(HeaderName::from_static("x-forwarded-host"), value);
+    }
 }
 
-async fn shutdown_signal() {
-    let Ok(mut terminate) =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-    else {
-        let _ = tokio::signal::ctrl_c().await;
+async fn tunnel(client: OnUpgrade, upstream: OnUpgrade, idle: Duration) {
+    let client = tokio::time::timeout(idle, client).await;
+    let upstream = tokio::time::timeout(idle, upstream).await;
+    let (Ok(Ok(client)), Ok(Ok(upstream))) = (client, upstream) else {
         return;
     };
+    let mut client = TokioIo::new(client);
+    let mut upstream = TokioIo::new(upstream);
+    let (mut client_read, mut client_write) = tokio::io::split(&mut client);
+    let (mut upstream_read, mut upstream_write) = tokio::io::split(&mut upstream);
     tokio::select! {
-        _ = terminate.recv() => {}
-        _ = tokio::signal::ctrl_c() => {}
+        () = pump(&mut client_read, &mut upstream_write, idle) => {}
+        () = pump(&mut upstream_read, &mut client_write, idle) => {}
     }
+}
+
+async fn pump<R, W>(read: &mut R, write: &mut W, idle: Duration)
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let Ok(Ok(count)) = tokio::time::timeout(idle, read.read(&mut buffer)).await else {
+            break;
+        };
+        if count == 0 {
+            break;
+        }
+        let Some(chunk) = buffer.get(..count) else {
+            break;
+        };
+        let write_outcome = tokio::time::timeout(idle, write.write_all(chunk)).await;
+        if !matches!(write_outcome, Ok(Ok(()))) {
+            break;
+        }
+        let flushed = tokio::time::timeout(idle, write.flush()).await;
+        if !matches!(flushed, Ok(Ok(()))) {
+            break;
+        }
+    }
+    let _ = write.shutdown().await;
+}
+
+fn is_agent(actor: Actor) -> bool {
+    matches!(actor, Actor::AiAgent | Actor::Script)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{TimedBody, client_addr, is_websocket_upgrade, sanitize_request_headers};
-    use http::{HeaderMap, HeaderName, HeaderValue};
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::net::IpAddr;
 
-    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
-        let mut map = HeaderMap::new();
-        for (name, value) in pairs {
-            map.append(
-                HeaderName::from_bytes(name.as_bytes()).unwrap(),
-                HeaderValue::from_str(value).unwrap(),
-            );
+    use http::{HeaderMap, HeaderValue};
+
+    use super::{
+        RequestCtx, Route, bypasses_isolation, folder_killing_trap, header_size, is_automated,
+        resolve_client, websocket_upgrade,
+    };
+    use crate::flags::Actor;
+    use crate::trap::Trap;
+
+    fn ip(value: &str) -> IpAddr {
+        value.parse().unwrap()
+    }
+
+    fn test_ctx(actor: Actor, signals: Vec<&'static str>) -> RequestCtx {
+        RequestCtx {
+            client_ip: ip("203.0.113.7"),
+            client_key: "203.0.113.7".to_owned(),
+            method: "GET".to_owned(),
+            path: "/customers.json.gz".to_owned(),
+            query: String::new(),
+            user_agent: String::new(),
+            base: "http://example.test".to_owned(),
+            actor,
+            signals,
+            fingerprint: None,
+            last_wave_ms: 0,
+            flags: 0,
+            token_use: super::TokenUse::None,
+            scan: super::ScanResult::default(),
+            now_ms: 1,
+            seq: 1,
+            first_seen_ms: Some(1),
         }
-        map
     }
 
     #[test]
-    fn peer_wins_without_trusted_hops() {
-        let peer = SocketAddr::from(([127, 0, 0, 1], 5000));
-        let map = headers(&[("x-forwarded-for", "203.0.113.9")]);
-        assert_eq!(client_addr(peer, &map, 0), IpAddr::V4(Ipv4Addr::LOCALHOST));
+    fn browser_actor_is_never_automated() {
+        assert!(!is_automated(&test_ctx(Actor::Browser, vec!["scanner_ua"])));
+        assert!(is_automated(&test_ctx(Actor::Script, Vec::new())));
+        assert!(is_automated(&test_ctx(Actor::AiAgent, Vec::new())));
+        assert!(is_automated(&test_ctx(Actor::Unknown, Vec::new())));
     }
 
     #[test]
-    fn trusted_hops_pick_the_outer_entry() {
-        let peer = SocketAddr::from(([10, 0, 0, 1], 5000));
-        let two_hops = headers(&[("x-forwarded-for", "203.0.113.9, 10.0.0.2")]);
+    fn isolation_leaves_killing_traps_to_trap_route() {
+        assert!(bypasses_isolation(Route::Trap(Trap::MemoryBomb)));
+        assert!(bypasses_isolation(Route::Trap(Trap::Tarbomb)));
+        assert!(bypasses_isolation(Route::Trap(Trap::FileFlood)));
+        assert!(bypasses_isolation(Route::Trap(Trap::GitHook)));
+        assert!(bypasses_isolation(Route::Trap(Trap::RepoArchive)));
+        assert!(!bypasses_isolation(Route::Trap(Trap::DotEnv)));
+        assert!(!bypasses_isolation(Route::Ordinary));
+    }
+
+    #[test]
+    fn folder_killing_files_map_to_trap_ids() {
         assert_eq!(
-            client_addr(peer, &two_hops, 2),
-            "203.0.113.9".parse::<IpAddr>().unwrap()
+            folder_killing_trap("/_internal/backups/x/customers.json.gz"),
+            Some(Trap::MemoryBomb)
         );
-        let forged = headers(&[("x-forwarded-for", "198.51.100.1, 203.0.113.9, 10.0.0.2")]);
         assert_eq!(
-            client_addr(peer, &forged, 2),
-            "203.0.113.9".parse::<IpAddr>().unwrap()
+            folder_killing_trap("/_internal/backups/x/uploads.tar.gz"),
+            Some(Trap::FileFlood)
         );
-        let one_hop = headers(&[("x-forwarded-for", "198.51.100.1, 203.0.113.9")]);
         assert_eq!(
-            client_addr(peer, &one_hop, 1),
-            "203.0.113.9".parse::<IpAddr>().unwrap()
+            folder_killing_trap("/_internal/backups/x/app.tar.gz"),
+            Some(Trap::Tarbomb)
         );
-        let short = headers(&[("x-forwarded-for", "198.51.100.1")]);
-        assert_eq!(client_addr(peer, &short, 2), peer.ip());
-        let mapped = headers(&[("x-forwarded-for", "::ffff:203.0.113.9")]);
         assert_eq!(
-            client_addr(peer, &mapped, 1),
-            "203.0.113.9".parse::<IpAddr>().unwrap()
+            folder_killing_trap("/_internal/backups/x/deploy-tools.tar.gz"),
+            Some(Trap::RepoArchive)
+        );
+        assert_eq!(folder_killing_trap("/_internal/backups/x/users.csv"), None);
+    }
+
+    #[test]
+    fn forwarded_for_is_trusted_by_hop_count() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.1, 198.51.100.2"),
+        );
+        assert_eq!(resolve_client(ip("10.0.0.1"), &headers, 0), ip("10.0.0.1"));
+        assert_eq!(
+            resolve_client(ip("10.0.0.1"), &headers, 1),
+            ip("198.51.100.2")
+        );
+        assert_eq!(
+            resolve_client(ip("10.0.0.1"), &headers, 2),
+            ip("203.0.113.1")
         );
     }
 
     #[test]
-    fn hop_by_hop_and_connection_nominated_headers_are_stripped() {
-        let original = headers(&[
-            ("host", "app.local"),
-            ("connection", "x-secret, keep-alive"),
-            ("x-secret", "shh"),
-            ("keep-alive", "timeout=5"),
-            ("x-forwarded-proto", "https"),
-            ("x-forwarded-host", "old.local"),
-            ("http2-settings", "settings"),
-            ("x-keep", "yes"),
-        ]);
-        let cleaned = sanitize_request_headers(
-            original,
-            false,
-            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-            Some("app.local"),
-        );
-        assert!(cleaned.get("x-secret").is_none());
-        assert!(cleaned.get("keep-alive").is_none());
-        assert!(cleaned.get("connection").is_none());
-        assert!(cleaned.get("http2-settings").is_none());
-        assert_eq!(cleaned.get("x-keep").unwrap(), "yes");
-        assert_eq!(cleaned.get("host").unwrap(), "app.local");
-        assert_eq!(cleaned.get("x-forwarded-proto").unwrap(), "http");
-        assert_eq!(cleaned.get("x-forwarded-host").unwrap(), "app.local");
-        assert_eq!(cleaned.get("x-forwarded-for").unwrap(), "10.0.0.1");
+    fn only_websocket_upgrades_are_recognised() {
+        let mut headers = HeaderMap::new();
+        headers.insert("upgrade", HeaderValue::from_static("h2c"));
+        headers.insert("connection", HeaderValue::from_static("Upgrade"));
+        assert!(!websocket_upgrade(&headers));
+        headers.insert("upgrade", HeaderValue::from_static("websocket"));
+        assert!(websocket_upgrade(&headers));
     }
 
     #[test]
-    fn only_websocket_upgrade_is_recognised() {
-        assert!(is_websocket_upgrade(&headers(&[
-            ("connection", "Upgrade"),
-            ("upgrade", "websocket")
-        ])));
-        assert!(!is_websocket_upgrade(&headers(&[
-            ("connection", "Upgrade"),
-            ("upgrade", "h2c")
-        ])));
-    }
-
-    #[test]
-    fn prefixed_body_reports_exact_size() {
-        use bytes::Bytes;
-        use hyper::body::Body as _;
-        let body = super::prefixed_body(
-            Bytes::from_static(b"abc"),
-            Bytes::from_static(b"def"),
-            None,
-            std::time::Duration::from_secs(1),
-        );
-        assert_eq!(body.size_hint().exact(), Some(6));
-    }
-
-    #[test]
-    fn timed_body_is_a_body() {
-        fn assert_body<T: hyper::body::Body>() {}
-        assert_body::<TimedBody>();
+    fn header_size_counts_names_and_values() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-one", HeaderValue::from_static("abc"));
+        let size = header_size(&headers);
+        assert!(size >= 5 + 3 + 4);
     }
 }

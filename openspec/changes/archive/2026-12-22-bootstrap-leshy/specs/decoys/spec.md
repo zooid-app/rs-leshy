@@ -1,10 +1,7 @@
-## Purpose
-Serve harmless uncacheable decoy responses in place of missing routes and an endless generated maze, without shadowing real routes or announcing leshy.
-
 ## ADDED Requirements
 
 ### Requirement: Real routes are not shadowed by default
-The system SHALL serve a decoy for a trap path only when the upstream answers 404, unless `LESHY_DECOY_WHEN=always` or the path is under the reserved `LESHY_PREFIX`.
+The system SHALL serve a decoy for a trap path only when the upstream answers 404, unless the path is under the reserved `LESHY_PREFIX`.
 
 #### Scenario: Upstream owns the path
 - **WHEN** the upstream answers 200 for `/openapi.json`
@@ -15,7 +12,7 @@ The system SHALL serve a decoy for a trap path only when the upstream answers 40
 - **THEN** the client receives a fake `.env` with status 200
 
 ### Requirement: Decoys are harmless and uncacheable
-The system SHALL build decoys without any real credential, publicly resolvable hostname or reflected request content, and send them with `Cache-Control: no-store`.
+The system SHALL build decoys without any real credential, publicly resolvable hostname or reflected request content, and send them with `Cache-Control: no-store`. Except for the killing traps in `killing-traps`, which answer only automated clients, a decoy SHALL NOT damage or run code on the visitor's machine.
 
 #### Scenario: Fake env file
 - **WHEN** a `.env` decoy is served
@@ -28,19 +25,19 @@ The system SHALL generate maze pages that link to further maze pages, the same c
 - **WHEN** a client follows a link on a maze page
 - **THEN** it receives another page with further links
 
-### Requirement: Traps can be turned off
-The system SHALL ignore any trap listed in `LESHY_DISABLED_TRAPS`.
+### Requirement: Traps cannot be turned off
+The system SHALL answer every trap path in its catalog; there SHALL be no environment variable that disables traps.
 
-#### Scenario: Disabled maze
-- **WHEN** `LESHY_DISABLED_TRAPS=maze`
-- **THEN** `/_internal/x` is forwarded like any other path
+#### Scenario: No disable switch
+- **WHEN** a client requests `/_internal/x`
+- **THEN** the maze answers whether or not other settings are present
 
-### Requirement: Breadcrumb headers are opt in
-The system SHALL add a `Link` header pointing into the maze to upstream responses only when `LESHY_BREADCRUMBS=true` and the mode is not `report`.
+### Requirement: Breadcrumb headers are always added
+The system SHALL add a `Link` header pointing into the maze to upstream responses when the mode is not `report` and the response is not a protocol switch.
 
-#### Scenario: Default
-- **WHEN** breadcrumbs are not configured
-- **THEN** upstream responses gain no header
+#### Scenario: Decoy mode
+- **WHEN** the upstream answers a request in decoy mode
+- **THEN** the response carries a `Link` header into the maze
 
 ### Requirement: Decoys differ between deployments
 The system SHALL derive decoy host names, ordering and filler values from the key, and SHALL NOT use names reserved for documentation or testing.

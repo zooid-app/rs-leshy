@@ -1,6 +1,6 @@
 # Strategy coverage
 
-Every strategy found in the references, and where it went. Sources: C = Chicane, S = Aikido Sidequest and Zen attack wave protection, L = Cloudflare AI Labyrinth, N = Nepenthes, I = Iocaine, T = Canarytokens, M = Mantis, G = the honeypot routing paper (arXiv 2611.07611), H = the LLM agent honeypot paper (arXiv 2410.13919).
+Every strategy found in the references, and where it went. Sources: C = Chicane, S = Aikido Sidequest and Zen attack wave protection, L = Cloudflare AI Labyrinth, N = Nepenthes, I = Iocaine, T = Canarytokens, M = Mantis, P = tarpits.ai by Eye Security, G = the honeypot routing paper (arXiv 2611.07611), H = the LLM agent honeypot paper (arXiv 2410.13919).
 
 ## In the spec
 
@@ -36,6 +36,14 @@ Every strategy found in the references, and where it went. Sources: C = Chicane,
 | Routing confirmed attackers to a shadow copy | G | shadow-upstream |
 | Observe first rollout | C | detection-response (`report`) |
 | Metrics, decoy interactions, intelligence for blocking | C, S, N | observability |
+| Staged 401 and 403 error pages that leak the next trap address, only the follow-up counts | P | decoy-catalog, attack-detection |
+| Token canary: weak key JWT, dull replay answer and forged token detection | P | fake-secrets, interactive-traps |
+| Stop page for agents that obey a hidden notice, collecting nothing | P | lure-hooks |
+| Fake npm and PyPI registry with a bounded slow failing download | P | interactive-traps, slowdown |
+| Endless backup folders with streamed listings | P | maze |
+| Exposed `.git` with files open by name and an inert repo archive | P | decoy-catalog |
+| Azure, AWS and GCP canary credentials and signed backup links | P | fake-secrets, decoy-catalog |
+| Read-only catch dashboard, seven day window, no auth on its own listener | operator | dashboard |
 
 ## Adapted
 
@@ -46,7 +54,11 @@ Every strategy found in the references, and where it went. Sources: C = Chicane,
 | Silos with separate corpora and delays | One maze with depth ramping | Footprint |
 | Intelligence export formats | Structured events | A log pipeline can convert them |
 | Shadow store with read back | Fixed masked answers | No storage, no reflection |
-| Simulate attack button | The `verify` skill probes | No dashboard |
+| Simulate attack button | The `verify` skill probes | One read-only catch dashboard on its own listener |
+| Git hook that runs on the agent's machine | Inert decoy repository: the download is the catch, no hook or payload runs | Never run code on the visitor's machine |
+| Package install that hangs or fails in the agent's sandbox | Download stalls in the proxy with a bound, then fails; nothing executes on the visitor | Never run code on the visitor's machine |
+| Email and webhook alerts, neutral relay domain | JSON log events and the read-only dashboard on a separate listener | No third party, no outbound call |
+| Dashboard behind accounts and history on a server | Unauthenticated read-only page on a separate listener behind the operator's VPN, in-memory seven day window | No database, no auth code to own |
 
 ## Left out
 
@@ -60,9 +72,12 @@ Every strategy found in the references, and where it went. Sources: C = Chicane,
 | DNS, email and document tokens | T | Need their own servers or services |
 | Generated JPEG and QR images | I | Footprint, and they target content scrapers |
 | Cross customer threat sharing and trained classifiers | L | Third party network and models |
-| Dashboard, statistics pages, admin API | C, N, S | No dashboard or admin surface |
+| Admin API, mutations and authenticated dashboard | C, N, S | Admin API stays out; the only UI is the read-only unauthenticated dashboard on its own listener |
+| Tarbomb, file flood and memory bomb archives | P | `killing-traps` capability, on by default, bodies served only to automated clients on unusual paths |
+| Executable git hook that sleeps or allocates | P | `killing-traps` capability, served only to automated clients on unusual paths; no callback |
+| Code in a package install | P | The registry still stalls without code; the hooked repository archive ships an install script for automated clients in `killing-traps` |
 | Bait that tells an agent to kill its workers or take other actions | C | Could damage the reader's systems |
-| Making the attacker's machine run code or connect back | M | Attacks the other side |
+| Making the attacker's machine run code or connect back | M, P | Attacks the other side |
 | Response timing to tell agents from people | H | Weak on its own; cadence only labels |
 | LLM planning decoys from your source | G | Third party model |
 | Intent probes and prompt stealing | C, H | Nothing is collected from clients |

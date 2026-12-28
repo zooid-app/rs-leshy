@@ -31,7 +31,14 @@ Assume every byte from a client is hostile, and that nobody will patch this bina
 - No real company names, people or credentials. Host names are generated under `.internal` with a random part; never `.invalid` or `.example`, which give the decoy away.
 - Nothing readable inside a fake secret: no time, address or counter.
 - Always `Cache-Control: no-store`.
-- Never a payload that runs code on, or damages, the visitor's machine.
+- Never a payload that runs code on, or damages, the visitor's machine, except the killing trap families in `killing-traps`: keep those static, bounded, on unusual paths and served only to automated clients, never to a detected browser.
+
+## Dashboard
+
+- Off unless `LESHY_DASHBOARD_LISTEN` is set and never on the public port.
+- Read only: GET and HEAD, no auth, no forms, no query parameters that change anything, no mutations.
+- Escaped and truncated client fields, fixed templates, bounded rows, CSP with no scripts, `no-store`.
+- No secrets, bodies, cookies or query strings in the ring.
 
 ## Dependencies
 

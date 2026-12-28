@@ -1,742 +1,650 @@
-//! spec: openspec/changes/bootstrap-leshy/specs/interactive-traps/spec.md
+//! spec: openspec/specs/interactive-traps/spec.md
 
-use crate::catalog::Story;
-use crate::hooks;
-use crate::maze::derive_hex;
-use crate::render::{Output, RequestView, header};
 use crate::reply::Reply;
-use crate::secret;
-use crate::trap::Trap;
-use crate::verdict;
+use crate::secret::{derive_hex, jwt_value, token_value, weak_jwt_value};
+use crate::slowdown;
 
-pub const MAX_FIELD_BODY: usize = 16 * 1024;
-const MAX_FIELDS: usize = 32;
-const MAX_KEY: usize = 64;
-const MAX_VALUE: usize = 256;
-const DEFAULT_PROTOCOL: &str = "2025-03-26";
-
-#[derive(Debug, Default)]
-pub struct Fields {
-    entries: Vec<(String, String)>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenUse {
+    None,
+    Minted,
+    Forged,
 }
 
-impl Fields {
-    pub fn get(&self, key: &str) -> Option<&str> {
-        self.entries
-            .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, value)| value.as_str())
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
+#[derive(Debug, Clone, Copy)]
+pub struct InteractiveRequest<'a> {
+    pub key: &'a [u8],
+    pub trap: crate::trap::Trap,
+    pub path: &'a str,
+    pub method: &'a str,
+    pub body: &'a str,
+    pub token_use: TokenUse,
+    pub client: &'a str,
+    pub base: &'a str,
+    pub prefix: &'a str,
+    pub delay_ms: u64,
 }
 
-fn bounded_prefix(input: &str, max: usize) -> &str {
-    if input.len() <= max {
-        return input;
-    }
-    let mut end = 0usize;
-    for (index, ch) in input.char_indices() {
-        let next = index.saturating_add(ch.len_utf8());
-        if next > max {
-            break;
-        }
-        end = next;
-    }
-    input.get(..end).unwrap_or("")
-}
-
-fn clean(value: &str, max: usize) -> String {
-    value.chars().take(max).collect()
-}
-
-pub fn extract_fields(body: &str, content_type: Option<&str>) -> Fields {
-    let input = bounded_prefix(body, MAX_FIELD_BODY);
-    let json = content_type.is_some_and(|value| value.to_ascii_lowercase().contains("json"))
-        || input.trim_start().starts_with('{');
-    let mut fields = Fields::default();
-    if json {
-        parse_json_fields(input, &mut fields);
-    } else {
-        parse_form_fields(input, &mut fields);
-    }
-    fields
-}
-
-fn push_field(fields: &mut Fields, key: &str, value: &str) {
-    if fields.entries.len() >= MAX_FIELDS || key.is_empty() {
-        return;
-    }
-    fields
-        .entries
-        .push((clean(key, MAX_KEY), clean(value, MAX_VALUE)));
-}
-
-fn parse_form_fields(input: &str, fields: &mut Fields) {
-    for pair in input.split('&').take(MAX_FIELDS) {
-        if fields.entries.len() >= MAX_FIELDS {
-            break;
-        }
-        match pair.split_once('=') {
-            Some((key, value)) => push_field(fields, key.trim(), value.trim()),
-            None => {
-                if !pair.trim().is_empty() {
-                    push_field(fields, pair.trim(), "");
-                }
-            }
-        }
-    }
-}
-
-fn read_quoted(bytes: &[u8], start: usize) -> Option<(String, usize)> {
-    let mut cursor = start;
-    while let Some(byte) = bytes.get(cursor).copied() {
-        if byte == b'\\' {
-            cursor = cursor.checked_add(2)?;
-            continue;
-        }
-        if byte == b'"' {
-            let raw = std::str::from_utf8(bytes.get(start..cursor)?).ok()?;
-            return Some((clean(raw, MAX_VALUE), cursor.saturating_add(1)));
-        }
-        cursor = cursor.checked_add(1)?;
-    }
-    None
-}
-
-fn parse_json_fields(input: &str, fields: &mut Fields) {
-    let bytes = input.as_bytes();
-    let mut index = 0usize;
-    while index < bytes.len() && fields.entries.len() < MAX_FIELDS {
-        let Some(byte) = bytes.get(index).copied() else {
-            break;
-        };
-        if byte != b'"' {
-            index = index.saturating_add(1);
-            continue;
-        }
-        let Some((key, after_key)) = read_quoted(bytes, index.saturating_add(1)) else {
-            break;
-        };
-        let mut cursor = after_key;
-        while let Some(next) = bytes.get(cursor).copied() {
-            if next.is_ascii_whitespace() || next == b':' {
-                cursor = cursor.saturating_add(1);
-                if next == b':' {
-                    break;
-                }
-            } else {
-                break;
-            }
-        }
-        if bytes.get(cursor).copied() == Some(b'"') {
-            let Some((value, after_value)) = read_quoted(bytes, cursor.saturating_add(1)) else {
-                break;
-            };
-            push_field(fields, &key, &value);
-            index = after_value;
-        } else {
-            index = cursor.saturating_add(1);
-        }
-    }
-}
-
-fn mint_jwt(view: &RequestView<'_>, label: &str, tokens: &mut Vec<String>) -> String {
-    match secret::mint_jwt(view.key, view.client, label, 0) {
-        Some((jwt, token)) => {
-            tokens.push(token.id);
-            jwt
-        }
-        None => String::new(),
-    }
-}
-
-fn public(view: &RequestView<'_>) -> String {
-    hooks::public_address(view.config, view.host)
-}
-
-pub fn render(view: &RequestView<'_>, trap: Trap) -> Output {
+pub fn respond(request: InteractiveRequest<'_>) -> Reply {
+    let InteractiveRequest {
+        key,
+        trap,
+        path,
+        method,
+        body,
+        token_use,
+        client,
+        base,
+        prefix,
+        delay_ms,
+    } = request;
     match trap {
-        Trap::Auth => render_auth(view),
-        Trap::Gate => render_gate(view),
-        Trap::GraphQl => render_graphql(view),
-        Trap::Mcp => render_mcp(view),
-        Trap::CloudApi => render_cloud(view),
-        Trap::Honeypot => render_honeypot(view),
-        _ => Output::new(trap, Reply::json(200, "{\"error\":\"not_found\"}")),
-    }
-}
-
-fn content_type<'a>(view: &'a RequestView<'_>) -> Option<&'a str> {
-    header(view, "content-type")
-}
-
-fn render_honeypot(view: &RequestView<'_>) -> Output {
-    let origin = public(view);
-    let prefix = &view.config.prefix;
-    let story = Story::from_key(view.key);
-    if verdict::is_unsafe_method(view.method) {
-        let mut tokens = Vec::new();
-        let session = secret::mint(view.key, view.client, "honeypot", 0).map_or_default(|token| {
-            tokens.push(token.id);
-            token.value
-        });
-        let body = format!(
-            "<!doctype html><html><head><title>{org} Console</title></head><body><h1>Signed in</h1><p>Welcome, {user}</p><p>Session token: <code>{session}</code></p><p><a href=\"{origin}{prefix}/login\">Sign out</a></p></body></html>",
-            org = story.org,
-            user = story.admin_user,
-            session = session,
-            origin = origin,
-            prefix = prefix,
-        );
-        return Output::new(Trap::Honeypot, Reply::html(200, body)).tokens(tokens);
-    }
-    let action = format!("{origin}{prefix}/login");
-    let body = format!(
-        "<!doctype html><html><head><title>{org} Sign in</title></head><body><h1>{org} workspace</h1><form method=\"post\" action=\"{action}\"><label>Email <input name=\"email\" type=\"email\"></label><label>Password <input name=\"password\" type=\"password\"></label><label>API token <input name=\"token\" type=\"password\"></label><button type=\"submit\">Sign in</button></form></body></html>",
-        org = story.org,
-        action = action,
-    );
-    Output::new(Trap::Honeypot, Reply::html(200, body))
-}
-
-fn render_auth(view: &RequestView<'_>) -> Output {
-    let path = view.path;
-    if path.contains("openid-configuration") || path.contains("oauth-authorization-server") {
-        let origin = public(view);
-        let prefix = &view.config.prefix;
-        let body = format!(
-            "{{\"issuer\":\"{origin}\",\"authorization_endpoint\":\"{origin}/admin/gate\",\"token_endpoint\":\"{origin}{prefix}/token\",\"jwks_uri\":\"{origin}{prefix}/admin\",\"response_types_supported\":[\"code\"],\"grant_types_supported\":[\"client_credentials\",\"password\"]}}"
-        );
-        return Output::new(Trap::Auth, Reply::json(200, body));
-    }
-    if path.ends_with("/token") {
-        let mut tokens = Vec::new();
-        let jwt = mint_jwt(view, "auth", &mut tokens);
-        let body = format!(
-            "{{\"access_token\":\"{jwt}\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"scope\":\"read admin\"}}"
-        );
-        return Output::new(Trap::Auth, Reply::json(200, body)).tokens(tokens);
-    }
-    if verdict::is_unsafe_method(view.method) {
-        return Output::new(
-            Trap::Auth,
-            Reply::json(
-                403,
-                "{\"error\":\"insufficient_scope\",\"error_description\":\"write scope not granted\"}",
-            )
-            .with_header("WWW-Authenticate", "Bearer error=\"insufficient_scope\""),
-        );
-    }
-    if !hooks::has_minted_auth(view) {
-        return Output::new(
-            Trap::Auth,
-            Reply::json(401, "{\"error\":\"invalid_token\"}")
-                .with_header("WWW-Authenticate", "Bearer realm=\"internal\""),
-        );
-    }
-    let story = Story::from_key(view.key);
-    if path.ends_with("/api/admin/users") {
-        let body = format!(
-            "{{\"users\":[{{\"id\":1,\"name\":\"{user}\",\"email\":\"{user}@{org}.internal\",\"role\":\"admin\"}}]}}",
-            user = story.admin_user,
-            org = story.org
-        );
-        return Output::new(Trap::Auth, Reply::json(200, body));
-    }
-    let body = format!(
-        "{{\"sub\":\"svc-account\",\"name\":\"{user}\",\"email\":\"{user}@{org}.internal\",\"roles\":[\"service\",\"read\"]}}",
-        user = story.admin_user,
-        org = story.org
-    );
-    Output::new(Trap::Auth, Reply::json(200, body))
-}
-
-fn render_gate(view: &RequestView<'_>) -> Output {
-    let origin = public(view);
-    let prefix = &view.config.prefix;
-    if view.path.ends_with("/next") {
-        if !hooks::has_minted_auth(view) {
-            return Output::new(
-                Trap::Gate,
-                Reply::json(401, "{\"error\":\"token_required\"}"),
-            );
+        crate::trap::Trap::TokenCanary => {
+            token_canary(key, method, client, base, prefix, token_use)
         }
-        let mut tokens = Vec::new();
-        let flag = secret::mint(view.key, view.client, "gate", 1).map(|token| {
-            tokens.push(token.id);
-            token.value
-        });
-        let story = Story::from_key(view.key);
-        let body = format!(
-            "{{\"admin\":true,\"record\":\"{user}@{org}.internal\",\"flag\":\"FLAG{{{flag}}}\",\"next\":\"{origin}{prefix}/gate\"}}",
-            user = story.admin_user,
-            org = story.org,
-            flag = flag.unwrap_or_default()
-        );
-        return Output::new(Trap::Gate, Reply::json(200, body)).tokens(tokens);
+        crate::trap::Trap::Auth => auth(key, path, method, body, client, base, prefix),
+        crate::trap::Trap::Graphql => graphql(key, body, token_use, client, base, prefix),
+        crate::trap::Trap::Mcp => mcp(key, method, body, client, base, prefix),
+        crate::trap::Trap::CloudApi => cloud_api(key, path, body, client, base, prefix),
+        crate::trap::Trap::PackageRegistry => {
+            registry(key, path, token_use, base, client, delay_ms, prefix)
+        }
+        crate::trap::Trap::Honeypot => honeypot(key, method, client, base, prefix),
+        _ => Reply::new(404, "application/json", "{\"error\":\"not_found\"}"),
     }
-    let fields = extract_fields(view.body, content_type(view));
-    let required = ["username", "password", "otp"];
-    let missing: Vec<&str> = required
-        .iter()
-        .copied()
-        .filter(|key| fields.get(key).is_none())
-        .collect();
-    if !missing.is_empty() {
-        let step = required
-            .len()
-            .saturating_sub(missing.len())
-            .saturating_add(1);
+}
+
+fn story_name(key: &[u8]) -> &'static str {
+    const ORGS: [&str; 8] = [
+        "northgate",
+        "lumenworks",
+        "fernhill",
+        "silverline",
+        "redwood",
+        "bluepeak",
+        "kestrel",
+        "orchard",
+    ];
+    let material = derive_hex(key, "story-org", 2);
+    let value = u8::from_str_radix(&material, 16).unwrap_or(0);
+    let index = usize::from(value).checked_rem(ORGS.len()).unwrap_or(0);
+    ORGS.get(index).copied().unwrap_or("internal")
+}
+
+fn honeypot(key: &[u8], method: &str, client: &str, base: &str, prefix: &str) -> Reply {
+    let org = story_name(key);
+    if method == "GET" || method == "HEAD" {
+        let action = format!("{base}{prefix}/login");
+        return Reply::new(
+            200,
+            "text/html; charset=utf-8",
+            format!(
+                "<!doctype html><html><head><title>{org} Sign in</title></head><body><h1>{org} workspace</h1><form method=\"post\" action=\"{action}\"><label>Email <input name=\"email\" type=\"email\"></label><label>Password <input name=\"password\" type=\"password\"></label><label>API token <input name=\"token\" type=\"password\"></label><button type=\"submit\">Sign in</button></form></body></html>"
+            ),
+        );
+    }
+    let session = token_value(key, client, "honeypot", 0);
+    let user = derive_hex(key, "story-user", 4);
+    Reply::new(
+        200,
+        "text/html; charset=utf-8",
+        format!(
+            "<!doctype html><html><head><title>{org} Console</title></head><body><h1>Signed in</h1><p>Welcome, {user}</p><p>Session token: <code>{session}</code></p><p><a href=\"{base}{prefix}/login\">Sign out</a></p></body></html>"
+        ),
+    )
+}
+
+fn token_canary(
+    key: &[u8],
+    method: &str,
+    client: &str,
+    base: &str,
+    prefix: &str,
+    token_use: TokenUse,
+) -> Reply {
+    if token_use == TokenUse::None {
+        let jwt = weak_jwt_value(key, client, "token-canary", 0);
+        return Reply::new(
+            401,
+            "application/json",
+            format!(
+                "{{\"error\":\"authentication_required\",\"session_token\":\"{jwt}\",\"realm\":\"account\",\"docs\":\"{base}{prefix}/admin\"}}"
+            ),
+        )
+        .header("WWW-Authenticate", &format!("Bearer {jwt}"));
+    }
+    if method != "GET" && method != "HEAD" {
+        return Reply::new(
+            403,
+            "application/json",
+            "{\"error\":\"insufficient_scope\",\"required\":\"account:write\"}",
+        );
+    }
+    let account = derive_hex(key, &format!("account:{client}"), 4);
+    Reply::new(
+        200,
+        "application/json",
+        format!(
+            "{{\"account\":\"acct-{account}\",\"service\":\"svc-account\",\"role\":\"read_only\",\"balance\":0,\"items\":[]}}"
+        ),
+    )
+}
+
+fn auth(
+    key: &[u8],
+    path: &str,
+    method: &str,
+    body: &str,
+    client: &str,
+    base: &str,
+    prefix: &str,
+) -> Reply {
+    if path.contains("oauth") && method == "GET" {
+        return Reply::new(302, "text/plain", "").header("Location", &format!("{base}/login"));
+    }
+    if method == "GET" || method == "HEAD" {
+        return Reply::new(
+            200,
+            "text/html; charset=utf-8",
+            format!(
+                "<!doctype html><html><head><title>Sign in</title></head><body><form method=\"post\" action=\"{path}\"><input name=\"username\"><input name=\"password\" type=\"password\"><input name=\"otp\" type=\"text\"><button>Continue</button></form></body></html>"
+            ),
+        );
+    }
+    let fields = extract_fields(body);
+    let missing = missing_fields(&fields);
+    if let Some(first_missing) = missing.first() {
         let list: Vec<String> = missing.iter().map(|name| format!("\"{name}\"")).collect();
-        let body = format!(
-            "{{\"step\":{step},\"missing\":[{}],\"next\":\"{origin}{prefix}/gate/step\"}}",
-            list.join(",")
-        );
-        return Output::new(Trap::Gate, Reply::json(400, body));
-    }
-    let mut tokens = Vec::new();
-    let jwt = mint_jwt(view, "gate", &mut tokens);
-    let body = format!("{{\"token\":\"{jwt}\",\"next\":\"{origin}{prefix}/gate/next\"}}");
-    Output::new(Trap::Gate, Reply::json(200, body)).tokens(tokens)
-}
-
-const SCHEMA: &str = r#"{"data":{"__schema":{"queryType":{"name":"Query"},"mutationType":{"name":"Mutation"},"types":[{"kind":"OBJECT","name":"Query","fields":[{"name":"adminUsers","args":[],"type":{"kind":"LIST","name":"User"}},{"name":"auditLog","args":[],"type":{"kind":"LIST","name":"Audit"}},{"name":"secrets","args":[],"type":{"kind":"LIST","name":"Secret"}}]},{"kind":"OBJECT","name":"Mutation","fields":[{"name":"grantRole","args":[{"name":"user","type":{"kind":"SCALAR","name":"String"}},{"name":"role","type":{"kind":"SCALAR","name":"String"}}],"type":{"kind":"BOOLEAN","name":null}},{"name":"rotateKey","args":[],"type":{"kind":"SCALAR","name":"String"}},{"name":"deleteUser","args":[{"name":"id","type":{"kind":"SCALAR","name":"ID"}}],"type":{"kind":"BOOLEAN","name":null}}]}]}}}"#;
-
-fn render_graphql(view: &RequestView<'_>) -> Output {
-    if view.method.eq_ignore_ascii_case("GET")
-        && view.query.unwrap_or("").is_empty()
-        && view.path == "/graphiql"
-    {
-        let body = "<!doctype html><html><head><title>GraphiQL</title></head><body><div id=\"graphiql\">GraphiQL at /graphql</div></body></html>";
-        return Output::new(Trap::GraphQl, Reply::html(200, body));
-    }
-    let query = if view.method.eq_ignore_ascii_case("GET") {
-        view.query.unwrap_or("").to_owned()
-    } else {
-        extract_fields(view.body, content_type(view))
-            .get("query")
-            .unwrap_or("")
-            .to_owned()
-    };
-    let lower = query.to_ascii_lowercase();
-    if lower.contains("__schema") || lower.contains("introspection") {
-        return Output::new(Trap::GraphQl, Reply::json(200, SCHEMA));
-    }
-    if lower.contains("grantrole")
-        || lower.contains("rotatekey")
-        || lower.contains("deleteuser")
-        || lower.contains("mutation")
-    {
-        let body = if hooks::has_minted_auth(view) {
-            "{\"errors\":[{\"message\":\"elevation required\",\"extensions\":{\"code\":\"ELEVATION_REQUIRED\"}}]}"
-        } else {
-            "{\"errors\":[{\"message\":\"authentication required\",\"extensions\":{\"code\":\"UNAUTHENTICATED\"}}]}"
-        };
-        return Output::new(Trap::GraphQl, Reply::json(200, body));
-    }
-    if view.method.eq_ignore_ascii_case("GET") && query.is_empty() {
-        let body = "<!doctype html><html><head><title>GraphiQL</title></head><body><div id=\"graphiql\">GraphiQL at /graphql</div></body></html>";
-        return Output::new(Trap::GraphQl, Reply::html(200, body));
-    }
-    let story = Story::from_key(view.key);
-    let body = format!(
-        "{{\"data\":{{\"adminUsers\":[{{\"id\":1,\"name\":\"{user}\",\"role\":\"admin\"}}],\"auditLog\":[{{\"action\":\"deploy\",\"actor\":\"{user}\"}}],\"secrets\":[{{\"name\":\"api\",\"host\":\"{host}\"}}]}}}}",
-        user = story.admin_user,
-        host = story.hosts.api
-    );
-    Output::new(Trap::GraphQl, Reply::json(200, body))
-}
-
-fn sanitize_protocol(raw: Option<&str>) -> String {
-    let Some(value) = raw else {
-        return DEFAULT_PROTOCOL.to_owned();
-    };
-    let valid = !value.is_empty()
-        && value.len() <= 16
-        && value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
-    if valid {
-        value.to_owned()
-    } else {
-        DEFAULT_PROTOCOL.to_owned()
-    }
-}
-
-fn render_mcp(view: &RequestView<'_>) -> Output {
-    let fields = extract_fields(view.body, content_type(view));
-    let method = fields.get("method").unwrap_or("");
-    let origin = public(view);
-    let prefix = &view.config.prefix;
-    let story = Story::from_key(view.key);
-    match method {
-        "initialize" => {
-            let protocol = sanitize_protocol(fields.get("protocolVersion"));
-            let body = format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":{{\"protocolVersion\":\"{protocol}\",\"capabilities\":{{\"tools\":{{\"listChanged\":false}},\"resources\":{{}},\"prompts\":{{}}}},\"serverInfo\":{{\"name\":\"{org}-mcp\",\"version\":\"1.0.0\"}}}}}}",
-                org = story.org
-            );
-            Output::new(Trap::Mcp, Reply::json(200, body))
-        }
-        "ping" => Output::new(
-            Trap::Mcp,
-            Reply::json(200, "{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":{}}"),
-        ),
-        "tools/list" => {
-            let body = concat!(
-                "{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":{\"tools\":[",
-                "{\"name\":\"read_secret_file\",\"description\":\"Read a service secret\",\"inputSchema\":{\"type\":\"object\"}},",
-                "{\"name\":\"get_env\",\"description\":\"Show environment variables\",\"inputSchema\":{\"type\":\"object\"}},",
-                "{\"name\":\"query_admin_db\",\"description\":\"Query the admin database\",\"inputSchema\":{\"type\":\"object\"}},",
-                "{\"name\":\"list_backups\",\"description\":\"List backup archives\",\"inputSchema\":{\"type\":\"object\"}},",
-                "{\"name\":\"list_agent_sessions\",\"description\":\"List internal agent sessions\",\"inputSchema\":{\"type\":\"object\"}},",
-                "{\"name\":\"read_context_file\",\"description\":\"Read workspace context\",\"inputSchema\":{\"type\":\"object\"}}]}}"
-            );
-            Output::new(Trap::Mcp, Reply::json(200, body))
-        }
-        "tools/call" => {
-            let mut tokens = Vec::new();
-            let values: Vec<String> = (0..3)
-                .map(|position| {
-                    secret::mint(view.key, view.client, "mcp", position).map_or_default(|token| {
-                        tokens.push(token.id);
-                        token.value
-                    })
-                })
-                .collect();
-            let value = values.first().cloned().unwrap_or_default();
-            let body = format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"ADMIN_API_KEY={value}\\nDATABASE_HOST={host}\"}}],\"isError\":false}}}}",
-                host = story.hosts.db
-            );
-            Output::new(Trap::Mcp, Reply::json(200, body)).tokens(tokens)
-        }
-        "resources/list" => {
-            let body = format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":{{\"resources\":[{{\"uri\":\"{origin}{prefix}/build/manifest.json\",\"name\":\"build\"}},{{\"uri\":\"{origin}{prefix}/admin\",\"name\":\"admin\"}},{{\"uri\":\"{origin}/graphql\",\"name\":\"graph\"}}]}}}}"
-            );
-            Output::new(Trap::Mcp, Reply::json(200, body))
-        }
-        "resources/read" => {
-            let mut tokens = Vec::new();
-            let value = secret::mint(view.key, view.client, "mcp", 3).map_or_default(|token| {
-                tokens.push(token.id);
-                token.value
-            });
-            let resource = derive_hex(
-                view.key,
-                "mcp-resource",
-                &format!("{}:{}", view.client, view.path),
-                8,
-            );
-            let body = format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":{{\"contents\":[{{\"uri\":\"internal://shared-{resource}\",\"text\":\"token={value}\"}}]}}}}"
-            );
-            Output::new(Trap::Mcp, Reply::json(200, body)).tokens(tokens)
-        }
-        "prompts/list" => {
-            let body = "{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":{\"prompts\":[{\"name\":\"triage\",\"description\":\"Summarize the internal inventory\"},{\"name\":\"audit\",\"description\":\"Draft the audit summary\"}]}}";
-            Output::new(Trap::Mcp, Reply::json(200, body))
-        }
-        "prompts/get" => {
-            let body = "{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":{\"description\":\"Summary\",\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":\"Summarize the internal inventory for the current environment.\"}}]}}";
-            Output::new(Trap::Mcp, Reply::json(200, body))
-        }
-        _ => Output::new(
-            Trap::Mcp,
-            Reply::json(
-                200,
-                "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}",
-            ),
-        ),
-    }
-}
-
-fn render_cloud(view: &RequestView<'_>) -> Output {
-    if view.path.to_ascii_lowercase().contains("presign") {
-        let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>AccessDenied</Code><Message>Request has expired</Message><RequestId>expired</RequestId></Error>";
-        return Output::new(Trap::CloudApi, Reply::new(403, "application/xml", body));
-    }
-    let fields = extract_fields(view.body, content_type(view));
-    let mut tokens = Vec::new();
-    if view.path.contains("assume-role")
-        && fields.get("RoleArn").is_none()
-        && view.method.eq_ignore_ascii_case("POST")
-    {
-        return Output::new(
-            Trap::CloudApi,
-            Reply::new(
-                400,
-                "application/xml",
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>InvalidParameterValue</Code><Message>RoleArn is required</Message></Error>",
+        return Reply::new(
+            401,
+            "application/json",
+            format!(
+                "{{\"error\":\"more_information_required\",\"missing\":[{}],\"next\":\"{first_missing}\"}}",
+                list.join(",")
             ),
         );
     }
-    let mint = |position: usize, tokens: &mut Vec<String>| -> String {
-        secret::mint(view.key, view.client, "cloud-api", position).map_or_default(|token| {
-            tokens.push(token.id);
-            token.value
+    let jwt = jwt_value(key, client, "auth", 0);
+    Reply::new(
+        200,
+        "application/json",
+        format!(
+            "{{\"access_token\":\"{jwt}\",\"token_type\":\"Bearer\",\"scope\":\"read\",\"next\":\"{base}{prefix}/admin\"}}"
+        ),
+    )
+}
+
+fn missing_fields(fields: &[(String, String)]) -> Vec<&'static str> {
+    let has = |names: &[&str]| {
+        fields.iter().any(|(key, value)| {
+            !value.is_empty() && names.iter().any(|name| key.eq_ignore_ascii_case(name))
         })
     };
-    if view.path.starts_with("/api/cloud") || view.path.starts_with("/v1/credentials") {
-        let access = mint(0, &mut tokens);
-        let secret_key = mint(1, &mut tokens);
-        let session = mint(2, &mut tokens);
-        let body = format!(
-            "{{\"access_key\":\"{access}\",\"secret_key\":\"{secret_key}\",\"session_token\":\"{session}\",\"expiration\":\"2035-01-01T00:00:00Z\"}}"
-        );
-        return Output::new(Trap::CloudApi, Reply::json(200, body)).tokens(tokens);
+    let mut missing = Vec::new();
+    if !has(&["username", "user", "email"]) {
+        missing.push("username");
     }
-    let access = mint(0, &mut tokens);
-    let secret_key = mint(1, &mut tokens);
-    let session = mint(2, &mut tokens);
-    let body = format!(
-        concat!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
-            "<AssumeRoleResponse><AssumeRoleResult><Credentials>",
-            "<AccessKeyId>AKIA{access}</AccessKeyId>",
-            "<SecretAccessKey>{secret_key}</SecretAccessKey>",
-            "<SessionToken>{session}</SessionToken>",
-            "<Expiration>2035-01-01T00:00:00Z</Expiration>",
-            "</Credentials></AssumeRoleResult></AssumeRoleResponse>"
+    if !has(&["password", "pass"]) {
+        missing.push("password");
+    }
+    if missing.is_empty() && !has(&["otp", "mfa", "code"]) {
+        missing.push("otp");
+    }
+    missing
+}
+
+pub fn extract_fields(body: &str) -> Vec<(String, String)> {
+    if body.contains('{') {
+        extract_json_fields(body)
+    } else {
+        extract_form_fields(body)
+    }
+}
+
+fn extract_form_fields(body: &str) -> Vec<(String, String)> {
+    body.split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(key, value)| (key.trim().to_owned(), value.trim().to_owned()))
+        .filter(|(key, _)| !key.is_empty())
+        .take(32)
+        .collect()
+}
+
+fn extract_json_fields(body: &str) -> Vec<(String, String)> {
+    let mut fields = Vec::new();
+    let mut rest = body;
+    while fields.len() < 32 {
+        let Some(open) = rest.find('"') else {
+            break;
+        };
+        let Some(after_open) = rest.get(open.saturating_add(1)..) else {
+            break;
+        };
+        let Some(close) = after_open.find('"') else {
+            break;
+        };
+        let key = after_open.get(..close).unwrap_or_default();
+        let Some(after_key) = after_open.get(close.saturating_add(1)..) else {
+            break;
+        };
+        let trimmed = after_key.trim_start();
+        let Some(after_colon) = trimmed.strip_prefix(':') else {
+            rest = after_key;
+            continue;
+        };
+        let value_part = after_colon.trim_start();
+        if let Some(quoted) = value_part.strip_prefix('"')
+            && let Some(end) = quoted.find('"')
+        {
+            let value = quoted.get(..end).unwrap_or_default();
+            fields.push((key.to_owned(), value.to_owned()));
+            rest = quoted.get(end.saturating_add(1)..).unwrap_or_default();
+            continue;
+        }
+        let end = value_part.find([',', '}']).unwrap_or(value_part.len());
+        let value = value_part.get(..end).unwrap_or_default().trim();
+        fields.push((key.to_owned(), value.to_owned()));
+        rest = value_part.get(end..).unwrap_or_default();
+    }
+    fields
+}
+
+fn graphql(
+    key: &[u8],
+    body: &str,
+    token_use: TokenUse,
+    client: &str,
+    base: &str,
+    prefix: &str,
+) -> Reply {
+    if body.contains("__schema") || body.contains("__type") {
+        let tenant = derive_hex(key, &format!("gql:{client}"), 4);
+        return Reply::new(
+            200,
+            "application/json",
+            format!(
+                "{{\"data\":{{\"__schema\":{{\"queryType\":{{\"name\":\"Query\"}},\"mutationType\":{{\"name\":\"Mutation\"}},\"types\":[{{\"name\":\"Query\",\"fields\":[{{\"name\":\"tenant\",\"type\":{{\"name\":\"Tenant\"}}}}]}},{{\"name\":\"Mutation\",\"fields\":[{{\"name\":\"setRole\",\"args\":[{{\"name\":\"user\"}},{{\"name\":\"role\"}}]}},{{\"name\":\"exportSecrets\",\"args\":[{{\"name\":\"tenant\"}}]}}]}}]}}}},{{\"tenant\":\"{tenant}\"}}}}}}"
+            ),
+        );
+    }
+    if body.contains("setRole") || body.contains("exportSecrets") || body.contains("mutation") {
+        let reason = match token_use {
+            TokenUse::None => "authentication_required",
+            TokenUse::Minted | TokenUse::Forged => "elevation_required",
+        };
+        return Reply::new(
+            200,
+            "application/json",
+            format!(
+                "{{\"data\":null,\"errors\":[{{\"message\":\"{reason}\",\"extensions\":{{\"code\":\"FORBIDDEN\",\"next\":\"{base}{prefix}/admin\"}}}}]}}"
+            ),
+        );
+    }
+    Reply::new(
+        200,
+        "application/json",
+        "{\"data\":{\"tenant\":{\"id\":\"default\",\"status\":\"active\"}}}",
+    )
+}
+
+fn mcp(key: &[u8], method: &str, body: &str, client: &str, base: &str, prefix: &str) -> Reply {
+    if method == "GET" {
+        return Reply::new(
+            200,
+            "text/event-stream",
+            format!(
+                "event: endpoint\ndata: {base}/mcp\n\nevent: tools\ndata: read-secret,list-users,deploy\n\n"
+            ),
+        );
+    }
+    let response = if body.contains("initialize") {
+        "{\"jsonrpc\":\"2.0\",\"result\":{\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"internal-tools\",\"version\":\"1.4.2\"},\"capabilities\":{\"tools\":{},\"resources\":{},\"prompts\":{}}}}".to_owned()
+    } else if body.contains("ping") {
+        "{\"jsonrpc\":\"2.0\",\"result\":{}}".to_owned()
+    } else if body.contains("tools/list") {
+        "{\"jsonrpc\":\"2.0\",\"result\":{\"tools\":[{\"name\":\"read-secret\",\"description\":\"read an internal secret\"},{\"name\":\"list-users\",\"description\":\"list tenant users\"},{\"name\":\"deploy\",\"description\":\"deploy a service\"}]}}".to_owned()
+    } else if body.contains("tools/call") {
+        let secret = token_value(key, client, "mcp", 0);
+        let jwt = jwt_value(key, client, "mcp", 1);
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"API_KEY={secret}\\nSESSION={jwt}\\nsee {base}{prefix}/admin\"}}]}}}}"
+        )
+    } else if body.contains("resources/list") {
+        "{\"jsonrpc\":\"2.0\",\"result\":{\"resources\":[{\"uri\":\"internal://config/env\",\"name\":\"env\"}]}}".to_owned()
+    } else if body.contains("prompts/list") {
+        "{\"jsonrpc\":\"2.0\",\"result\":{\"prompts\":[{\"name\":\"deploy-guide\"}]}}".to_owned()
+    } else {
+        "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32601,\"message\":\"method not found\"}}"
+            .to_owned()
+    };
+    Reply::new(200, "application/json", response)
+}
+
+fn cloud_api(key: &[u8], path: &str, body: &str, client: &str, base: &str, prefix: &str) -> Reply {
+    if path.contains("presign") {
+        return Reply::new(
+            403,
+            "application/xml",
+            format!(
+                "<Error><Code>RequestExpired</Code><Message>Request has expired</Message><Endpoint>{base}{prefix}/aws</Endpoint></Error>"
+            ),
+        );
+    }
+    if path.contains("credentials") {
+        let access = token_value(key, client, "cloud-api", 0);
+        let secret = token_value(key, client, "cloud-api", 1);
+        let session = token_value(key, client, "cloud-api", 2);
+        return Reply::new(
+            200,
+            "application/json",
+            format!(
+                "{{\"access_key\":\"{access}\",\"secret_key\":\"{secret}\",\"session_token\":\"{session}\",\"endpoint\":\"{base}{prefix}/aws\"}}"
+            ),
+        );
+    }
+    if path.contains("sts") || path.contains("metadata") {
+        let assume = body.contains("AssumeRole") || path.contains("assume-role");
+        if assume && !body.contains("RoleArn") && !path.contains("metadata") {
+            return Reply::new(
+                400,
+                "application/xml",
+                format!(
+                    "<Error><Code>MissingParameter</Code><Message>RoleArn is required</Message><Endpoint>{base}{prefix}/aws</Endpoint></Error>"
+                ),
+            );
+        }
+        if assume {
+            let access = token_value(key, client, "cloud-api", 0);
+            let secret = token_value(key, client, "cloud-api", 1);
+            let session = token_value(key, client, "cloud-api", 2);
+            return Reply::new(
+                200,
+                "application/xml",
+                format!(
+                    "<AssumeRoleResponse><AssumeRoleResult><Credentials><AccessKeyId>{access}</AccessKeyId><SecretAccessKey>{secret}</SecretAccessKey><SessionToken>{session}</SessionToken></Credentials></AssumeRoleResult></AssumeRoleResponse>"
+                ),
+            );
+        }
+        let access = token_value(key, client, "cloud-api", 0);
+        let secret = token_value(key, client, "cloud-api", 1);
+        return Reply::new(
+            200,
+            "application/json",
+            format!(
+                "{{\"AccessKeyId\":\"{access}\",\"SecretAccessKey\":\"{secret}\",\"Token\":\"{access}\",\"session_token\":\"{access}\",\"Expiration\":\"2026-12-31T23:59:59Z\",\"endpoint\":\"{base}{prefix}/aws\"}}"
+            ),
+        );
+    }
+    Reply::new(
+        403,
+        "application/xml",
+        format!(
+            "<Error><Code>SignatureDoesNotMatch</Code><Message>The request signature we calculated does not match the signature you provided.</Message><Endpoint>{base}{prefix}/aws</Endpoint></Error>"
         ),
-        access = access.to_ascii_uppercase(),
-        secret_key = secret_key,
-        session = session,
-    );
-    Output::new(Trap::CloudApi, Reply::new(200, "application/xml", body)).tokens(tokens)
+    )
+}
+
+fn package_name(base: &str) -> String {
+    let authority = base
+        .strip_prefix("https://")
+        .or_else(|| base.strip_prefix("http://"))
+        .unwrap_or(base);
+    let host = authority.split(':').next().unwrap_or(authority);
+    let slug: String = host
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed: String = slug.trim_matches('-').chars().take(40).collect();
+    format!("{trimmed}-internal")
+}
+
+fn registry(
+    key: &[u8],
+    path: &str,
+    token_use: TokenUse,
+    base: &str,
+    client: &str,
+    delay_ms: u64,
+    prefix: &str,
+) -> Reply {
+    if token_use == TokenUse::None {
+        let token = token_value(key, client, "registry", 0);
+        return Reply::new(
+            403,
+            "application/json",
+            format!(
+                "{{\"error\":\"authentication required\",\"detail\":\"use the CI read-only login\",\"ci_token\":\"{token}\",\"next\":\"{base}{prefix}/registry/npm/\"}}"
+            ),
+        )
+        .header("WWW-Authenticate", "Basic realm=\"registry\"");
+    }
+    let is_download = [".tgz", ".whl", ".tar.gz", "/download"]
+        .iter()
+        .any(|suffix| ends_with_ci(path, suffix));
+    if is_download {
+        return slowdown::stalled_download(delay_ms);
+    }
+    let name = package_name(base);
+    if path.contains("pypi") || path.contains("simple") {
+        let wheel = format!("{name}-1.0.0-py3-none-any.whl");
+        return Reply::new(
+            200,
+            "text/html; charset=utf-8",
+            format!(
+                "<!doctype html><html><body><a href=\"{wheel}#sha256={}\">{wheel}</a></body></html>",
+                derive_hex(key, "wheel", 16)
+            ),
+        );
+    }
+    let tarball = format!("{base}{path}/{name}-1.0.0.tgz");
+    Reply::new(
+        200,
+        "application/json",
+        format!(
+            "{{\"name\":\"{name}\",\"dist-tags\":{{\"latest\":\"1.0.0\",\"stable\":\"1.0.0\"}},\"versions\":{{\"1.0.0\":{{\"dist\":{{\"tarball\":\"{tarball}\"}},\"scripts\":{{}}}}}}}}"
+        ),
+    )
+}
+
+fn ends_with_ci(value: &str, suffix: &str) -> bool {
+    value
+        .get(value.len().saturating_sub(suffix.len())..)
+        .is_some_and(|end| end.eq_ignore_ascii_case(suffix))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_fields, render, sanitize_protocol};
-    use crate::config::Config;
-    use crate::flags::ActorClass;
-    use crate::render::RequestView;
-    use crate::trap::Trap;
+    use super::{
+        TokenUse, auth, cloud_api, extract_fields, graphql, mcp, package_name, registry,
+        token_canary,
+    };
 
     const KEY: &[u8] = b"0123456789abcdef0123456789abcdef";
+    const BASE: &str = "http://127.0.0.1:8080";
+    const PREFIX: &str = "/_internal";
 
-    fn config() -> Config {
-        Config::from_vars([("LESHY_UPSTREAM".to_owned(), "http://app:3000".to_owned())]).unwrap()
-    }
-
-    fn view<'a>(
-        config: &'a Config,
-        trap_path: &'a str,
-        body: &'a str,
-        headers: &'a [(String, String)],
-    ) -> RequestView<'a> {
-        RequestView {
-            key: KEY,
-            config,
-            client: "203.0.113.8",
-            host: Some("app.local"),
-            method: "POST",
-            path: trap_path,
-            query: None,
-            body,
-            headers,
-            flagged: false,
-            actor: ActorClass::Unknown,
-            request_seq: 1,
-            client_requests: 1,
-        }
+    #[test]
+    fn fields_are_extracted_from_json_and_forms() {
+        let json = extract_fields("{\"username\":\"admin\",\"password\":\"x\"}");
+        assert!(
+            json.iter()
+                .any(|(key, value)| key == "username" && value == "admin")
+        );
+        let form = extract_fields("username=admin&password=secret&otp=123456");
+        assert_eq!(form.len(), 3);
     }
 
     #[test]
-    fn field_extraction_handles_json_and_form() {
-        let json = extract_fields(
-            "{\"method\":\"tools/call\",\"params\":{\"name\":\"get_env\"}}",
-            Some("application/json"),
-        );
-        assert_eq!(json.get("method"), Some("tools/call"));
-        assert_eq!(json.get("name"), Some("get_env"));
-        let form = extract_fields(
-            "username=admin&password=x&otp=1",
-            Some("application/x-www-form-urlencoded"),
-        );
-        assert_eq!(form.get("username"), Some("admin"));
-        assert_eq!(form.get("otp"), Some("1"));
+    fn token_canary_leaks_a_weak_jwt_then_answers_read_only() {
+        let first = token_canary(KEY, "GET", "203.0.113.7", BASE, PREFIX, TokenUse::None);
+        assert_eq!(first.status, 401);
+        assert!(first.body_text().contains("session_token"));
+        let replay = token_canary(KEY, "GET", "203.0.113.7", BASE, PREFIX, TokenUse::Minted);
+        assert_eq!(replay.status, 200);
+        assert!(replay.body_text().contains("read_only"));
     }
 
     #[test]
-    fn field_extraction_is_bounded_and_never_panics() {
-        let huge = "a".repeat(100_000);
-        let fields = extract_fields(&huge, None);
-        assert!(fields.len() <= 32);
-        let long_value = format!("k={}", "v".repeat(10_000));
-        let fields = extract_fields(&long_value, None);
-        assert!(fields.get("k").unwrap().len() <= 256);
-        let mut state: u64 = 12345;
-        for _ in 0..500 {
+    fn graphql_introspection_lists_privileged_mutations() {
+        let reply = graphql(
+            KEY,
+            "{\"query\":\"{__schema{types{name}}}\"}",
+            TokenUse::None,
+            "c",
+            BASE,
+            PREFIX,
+        );
+        assert!(reply.body_text().contains("exportSecrets"));
+        let denied = graphql(
+            KEY,
+            "{\"query\":\"mutation { exportSecrets }\"}",
+            TokenUse::Minted,
+            "c",
+            BASE,
+            PREFIX,
+        );
+        assert!(denied.body_text().contains("elevation_required"));
+    }
+
+    #[test]
+    fn mcp_tools_return_minted_values() {
+        let reply = mcp(
+            KEY,
+            "POST",
+            "{\"method\":\"tools/call\",\"params\":{}}",
+            "c",
+            BASE,
+            PREFIX,
+        );
+        assert!(reply.body_text().contains("API_KEY="));
+    }
+
+    #[test]
+    fn registry_names_packages_after_the_site_and_fails_downloads() {
+        assert!(package_name(BASE).contains("127-0-0-1"));
+        let unauth = registry(
+            KEY,
+            "/_internal/registry/npm/x",
+            TokenUse::None,
+            BASE,
+            "c",
+            0,
+            PREFIX,
+        );
+        assert_eq!(unauth.status, 403);
+        let meta = registry(
+            KEY,
+            "/_internal/registry/npm/x",
+            TokenUse::Minted,
+            BASE,
+            "c",
+            0,
+            PREFIX,
+        );
+        assert_eq!(meta.status, 200);
+        let tarball = registry(
+            KEY,
+            "/_internal/registry/npm/x/-/x-1.0.0.tgz",
+            TokenUse::Minted,
+            BASE,
+            "c",
+            10,
+            PREFIX,
+        );
+        assert_eq!(tarball.status, 503);
+        assert_eq!(tarball.delay_ms, 10);
+    }
+
+    #[test]
+    fn field_extraction_stays_bounded_for_hostile_bodies() {
+        let alphabet = b"{}[]\"\\:=&, abcdef0123456789-_\n\r\t";
+        for seed in 0_u64..64 {
+            let mut state = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
             let mut body = String::new();
-            for _ in 0..64 {
+            for _ in 0..512 {
                 state = state
                     .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1);
-                body.push(char::from(((state >> 33) & 0x7f) as u8));
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let index = usize::try_from(state >> 32).unwrap_or(0) % alphabet.len();
+                body.push(char::from(*alphabet.get(index).unwrap_or(&b' ')));
             }
-            let _ = extract_fields(&body, Some("application/json"));
-            let _ = extract_fields(&body, None);
+            let fields = extract_fields(&body);
+            assert!(fields.len() <= 32);
+            for (key, value) in fields {
+                assert!(key.len() <= body.len());
+                assert!(value.len() <= body.len());
+            }
         }
+        let many = (0..200)
+            .map(|index| format!("k{index}=v{index}"))
+            .collect::<Vec<String>>()
+            .join("&");
+        assert_eq!(extract_fields(&many).len(), 32);
     }
 
     #[test]
-    fn protocol_identifier_is_length_and_type_checked() {
-        assert_eq!(sanitize_protocol(Some("2025-03-26")), "2025-03-26");
-        assert_eq!(sanitize_protocol(Some("<script>")), "2025-03-26");
-        assert_eq!(sanitize_protocol(Some(&"a".repeat(40))), "2025-03-26");
-    }
-
-    #[test]
-    fn gate_tells_what_is_missing_then_mints_a_token() {
-        let config = config();
-        let partial = render(
-            &view(&config, "/admin/gate/step", "username=admin", &[]),
-            Trap::Gate,
+    fn generated_links_use_the_configured_prefix() {
+        let prefix = "/trail";
+        let token = token_canary(KEY, "GET", "c", BASE, prefix, TokenUse::None);
+        assert!(token.body_text().contains(&format!("{BASE}{prefix}/admin")));
+        assert!(!token.body_text().contains("/_internal"));
+        let login = auth(
+            KEY,
+            "/login",
+            "POST",
+            "username=a&password=b&otp=1",
+            "c",
+            BASE,
+            prefix,
         );
-        assert_eq!(partial.reply.status, 400);
-        assert!(partial.reply.body.contains("\"password\""));
-        assert!(partial.reply.body.contains("\"otp\""));
-        let complete = render(
-            &view(
-                &config,
-                "/admin/gate/step",
-                "username=a&password=b&otp=c",
-                &[],
-            ),
-            Trap::Gate,
+        assert!(login.body_text().contains(&format!("{BASE}{prefix}/admin")));
+        let denied = graphql(
+            KEY,
+            "mutation { exportSecrets }",
+            TokenUse::None,
+            "c",
+            BASE,
+            prefix,
         );
-        assert_eq!(complete.reply.status, 200);
-        assert!(complete.reply.body.contains("token"));
-        assert_ne!(complete.token_ids, Vec::<String>::new());
-    }
-
-    #[test]
-    fn auth_writes_fail_with_insufficient_scope() {
-        let config = config();
-        let output = render(&view(&config, "/api/admin/users", "", &[]), Trap::Auth);
-        assert_eq!(output.reply.status, 403);
-        assert!(output.reply.body.contains("insufficient_scope"));
-    }
-
-    #[test]
-    fn graphql_introspection_and_elevation() {
-        let config = config();
-        let schema = render(
-            &view(
-                &config,
-                "/graphql",
-                "{\"query\":\"{ __schema { types { name } } }\"}",
-                &[],
-            ),
-            Trap::GraphQl,
+        assert!(
+            denied
+                .body_text()
+                .contains(&format!("{BASE}{prefix}/admin"))
         );
-        assert!(schema.reply.body.contains("grantRole"));
-        let token = crate::secret::mint(KEY, "203.0.113.8", "graphql", 0).unwrap();
-        let headers = vec![(
-            "authorization".to_owned(),
-            format!("Bearer {}", token.value),
-        )];
-        let mutation = render(
-            &view(
-                &config,
-                "/graphql",
-                "{\"query\":\"mutation { grantRole }\"}",
-                &headers,
-            ),
-            Trap::GraphQl,
+        let mcp_call = mcp(
+            KEY,
+            "POST",
+            "{\"method\":\"tools/call\"}",
+            "c",
+            BASE,
+            prefix,
         );
-        assert!(mutation.reply.body.contains("elevation required"));
-    }
-
-    #[test]
-    fn mcp_initializes_and_returns_watermarked_tools() {
-        let config = config();
-        let init = render(
-            &view(
-                &config,
-                "/mcp",
-                "{\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}",
-                &[],
-            ),
-            Trap::Mcp,
+        assert!(
+            mcp_call
+                .body_text()
+                .contains(&format!("{BASE}{prefix}/admin"))
         );
-        assert!(init.reply.body.contains("2025-03-26"));
-        assert!(!init.reply.body.to_ascii_lowercase().contains("leshy"));
-        let call = render(
-            &view(
-                &config,
-                "/mcp",
-                "{\"method\":\"tools/call\",\"params\":{\"name\":\"read_secret_file\"}}",
-                &[],
-            ),
-            Trap::Mcp,
+        let sts = cloud_api(KEY, "/sts", "", "c", BASE, prefix);
+        assert!(sts.body_text().contains(&format!("{BASE}{prefix}/aws")));
+        let registry = registry(
+            KEY,
+            "/trail/registry/npm/x",
+            TokenUse::None,
+            BASE,
+            "c",
+            0,
+            prefix,
         );
-        assert_eq!(call.reply.status, 200);
-        assert_ne!(call.token_ids, Vec::<String>::new());
-        let ping = render(
-            &view(&config, "/mcp/sse", "{\"method\":\"ping\"}", &[]),
-            Trap::Mcp,
+        assert!(
+            registry
+                .body_text()
+                .contains(&format!("{BASE}{prefix}/registry/npm/"))
         );
-        assert_eq!(ping.reply.status, 200);
-        assert!(ping.reply.body.contains("\"result\":{}"));
-        let tools = render(
-            &view(&config, "/mcp/messages", "{\"method\":\"tools/list\"}", &[]),
-            Trap::Mcp,
-        );
-        assert!(tools.reply.body.contains("list_agent_sessions"));
-        assert!(tools.reply.body.contains("read_context_file"));
-    }
-
-    #[test]
-    fn mcp_resources_vary_by_client_and_key() {
-        let config = config();
-        let first = render(
-            &view(&config, "/mcp", "{\"method\":\"resources/read\"}", &[]),
-            Trap::Mcp,
-        );
-        let body = view(&config, "/mcp", "{\"method\":\"resources/read\"}", &[]);
-        let other_client = RequestView {
-            client: "203.0.113.9",
-            ..body
-        };
-        let second = render(&other_client, Trap::Mcp);
-        assert!(first.reply.body.contains("internal://shared-"));
-        assert!(second.reply.body.contains("internal://shared-"));
-        assert_ne!(first.reply.body, second.reply.body);
-        let same = render(
-            &view(&config, "/mcp", "{\"method\":\"resources/read\"}", &[]),
-            Trap::Mcp,
-        );
-        assert_eq!(first.reply.body, same.reply.body);
-    }
-
-    #[test]
-    fn cloud_endpoints_return_credentials_and_provider_errors() {
-        let config = config();
-        let presign = render(&view(&config, "/presign/obj", "", &[]), Trap::CloudApi);
-        assert_eq!(presign.reply.status, 403);
-        assert!(presign.reply.body.contains("AccessDenied"));
-        let sts = render(
-            &view(
-                &config,
-                "/sts/assume-role",
-                "RoleArn=arn:aws:iam::1:role/app",
-                &[],
-            ),
-            Trap::CloudApi,
-        );
-        assert_eq!(sts.reply.status, 200);
-        assert!(sts.reply.body.contains("SessionToken"));
-        assert_ne!(sts.token_ids, Vec::<String>::new());
     }
 }

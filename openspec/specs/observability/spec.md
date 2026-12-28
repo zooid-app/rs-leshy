@@ -39,3 +39,15 @@ The system SHALL include in events the client address, signals, confidence and f
 #### Scenario: Block list
 - **WHEN** replay events are filtered from the log
 - **THEN** their addresses are directly usable
+
+### Requirement: Catch confidence is set by what the client did
+The system SHALL record high confidence when a client follows a leaked path, obeys an obedience notice or forges a token, and medium confidence when it replays a minted secret or requests a trap path directly.
+
+#### Scenario: Follow the note
+- **WHEN** a client requests the path leaked in a 403 note
+- **THEN** the catch has high confidence
+
+#### Scenario: Direct probe
+- **WHEN** a client requests a trap path directly without the note
+- **THEN** the catch has medium confidence
+

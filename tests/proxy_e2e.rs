@@ -997,11 +997,6 @@ async fn report_mode_changes_nothing() {
         None,
         &[
             ("LESHY_MODE", "report"),
-            ("LESHY_DECOY_WHEN", "always"),
-            ("LESHY_INJECT_LINKS", "true"),
-            ("LESHY_BREADCRUMBS", "true"),
-            ("LESHY_ISOLATE", "true"),
-            ("LESHY_SHADOW_WRITES", "true"),
             ("LESHY_SHADOW_UPSTREAM", &shadow_url),
             ("LESHY_TARPIT_MS", "500"),
             ("LESHY_PROTECTED_WRITES", "/account/email"),
@@ -1095,13 +1090,9 @@ async fn events_metrics_and_replay() {
     let metrics = request(metrics_addr, "GET", "/metrics", &[]).await;
     assert_eq!(metrics.status, 200);
     assert!(metrics.body.contains("leshy_requests_total"));
-    assert!(metrics.body.contains("leshy_decoys_served_total"));
+    assert!(metrics.body.contains("leshy_decoys_total"));
+    assert!(metrics.body.contains("leshy_followups_total"));
     assert!(metrics.body.contains("leshy_secret_replays_total 1"));
-    assert!(
-        metrics
-            .body
-            .contains("leshy_interactions_total{family=\"auth\"} 1")
-    );
     assert!(!metrics.body.contains("127.0.0.1"));
 
     let (status, stdout, stderr) = leshy.stop().await;
@@ -1126,10 +1117,6 @@ async fn response_actions_injection_and_decoy_hosts() {
         upstream,
         None,
         &[
-            ("LESHY_INJECT_LINKS", "true"),
-            ("LESHY_DISRUPTION", "true"),
-            ("LESHY_BREADCRUMBS", "true"),
-            ("LESHY_SHADOW_WRITES", "true"),
             ("LESHY_PROTECTED_WRITES", "/account/email,/account/payout"),
             ("LESHY_FORM_ROUTES", "/account/edit"),
             ("LESHY_SEQUENCES", "/account/email>/account/payout:60"),
@@ -1223,9 +1210,6 @@ async fn response_actions_forms_shadow_writes_sequences_and_confusion() {
         upstream,
         None,
         &[
-            ("LESHY_INJECT_LINKS", "true"),
-            ("LESHY_DISRUPTION", "true"),
-            ("LESHY_SHADOW_WRITES", "true"),
             ("LESHY_PROTECTED_WRITES", "/account/email,/account/payout"),
             ("LESHY_FORM_ROUTES", "/account/edit"),
             ("LESHY_SEQUENCES", "/account/email>/account/payout:60"),
@@ -1324,8 +1308,6 @@ async fn confusion_is_injected_for_flagged_agents() {
         upstream,
         None,
         &[
-            ("LESHY_INJECT_LINKS", "true"),
-            ("LESHY_DISRUPTION", "true"),
             ("LESHY_TRUSTED_PROXY_HOPS", "1"),
             ("LESHY_WAVE_THRESHOLD", "2"),
         ],
@@ -1379,7 +1361,6 @@ async fn isolation_blocks_real_upstream() {
         upstream,
         None,
         &[
-            ("LESHY_ISOLATE", "true"),
             ("LESHY_TRUSTED_PROXY_HOPS", "1"),
             ("LESHY_WAVE_THRESHOLD", "2"),
         ],
@@ -1496,7 +1477,8 @@ async fn shadow_upstream_routes_flagged_and_leaves_hooks_local() {
         &[("x-forwarded-for", "203.0.113.203")],
     )
     .await;
-    assert_eq!(hook.status, 401);
+    assert_eq!(hook.status, 200);
+    assert!(hook.body.contains("\"service\":\"admin\""));
     assert_eq!(
         shadow_state.count.load(Ordering::Relaxed),
         shadow_before_hook
@@ -1842,7 +1824,11 @@ async fn minimal_config_defaults_are_safe() {
     let unknown = request(addr, "GET", "/missing", &[("x-upstream-status", "404")]).await;
     assert_eq!(unknown.status, 404);
     assert!(unknown.body.contains("GET /missing"));
-    assert!(unknown.header("link").is_none());
+    assert!(
+        unknown
+            .header("link")
+            .is_some_and(|value| value.contains("rel=\"prefetch\""))
+    );
 
     let openapi = request(
         addr,
@@ -1852,7 +1838,11 @@ async fn minimal_config_defaults_are_safe() {
     )
     .await;
     assert_eq!(openapi.status, 404);
-    assert!(openapi.header("link").is_none());
+    assert!(
+        openapi
+            .header("link")
+            .is_some_and(|value| value.contains("rel=\"prefetch\""))
+    );
 
     let robots = request(addr, "GET", "/robots.txt", &[("x-upstream-status", "404")]).await;
     assert_eq!(robots.status, 404);
@@ -1860,9 +1850,13 @@ async fn minimal_config_defaults_are_safe() {
 
     let suspect = request(addr, "GET", "/html", &[("user-agent", "sqlmap/1.8")]).await;
     assert_eq!(suspect.status, 200);
-    assert!(!suspect.body.contains("display:none"));
-    assert!(!suspect.body.contains("<!--"));
-    assert!(suspect.header("link").is_none());
+    assert!(suspect.body.contains("display:none"));
+    assert!(suspect.body.contains("<!-- maze:"));
+    assert!(
+        suspect
+            .header("link")
+            .is_some_and(|value| value.contains("rel=\"prefetch\""))
+    );
     assert!(suspect.elapsed < Duration::from_millis(500));
 
     let export = request(addr, "GET", "/api/export", &[("x-upstream-status", "404")]).await;
@@ -1945,7 +1939,11 @@ async fn safe_probes_keep_owned_routes_and_honeypot_detects_tokens() {
     let owned = request(addr, "GET", "/owned/.env", &[("x-upstream-status", "404")]).await;
     assert_eq!(owned.status, 404);
     assert!(owned.body.contains("GET /owned/.env"));
-    assert!(owned.header("link").is_none());
+    assert!(
+        owned
+            .header("link")
+            .is_some_and(|value| value.contains("rel=\"prefetch\""))
+    );
 
     let (_status, stdout, stderr) = leshy.stop().await;
     let logs = format!("{stdout}{stderr}");
@@ -2017,26 +2015,23 @@ async fn agent_traps_are_upstream_first_and_signal_protocol_hints() {
     assert!(logs.contains("ai_protocol"), "{logs}");
     assert!(logs.contains("ai_agent"), "{logs}");
 
-    let (upstream_disabled, _state) = start_upstream().await;
-    let disabled = Leshy::start(
-        upstream_disabled,
+    let (upstream_always_on, _state) = start_upstream().await;
+    let always_on = Leshy::start(
+        upstream_always_on,
         None,
-        &[
-            ("LESHY_AGGRESSIVENESS", "balanced"),
-            ("LESHY_DISABLED_TRAPS", "agent-config"),
-        ],
+        &[("LESHY_AGGRESSIVENESS", "balanced")],
     )
     .await;
-    let missing = request(
-        disabled.addr,
+    let trapped = request(
+        always_on.addr,
         "GET",
         "/CLAUDE.md",
         &[("x-upstream-status", "404")],
     )
     .await;
-    assert_eq!(missing.status, 404);
-    assert!(missing.body.contains("GET /CLAUDE.md"));
-    disabled.stop().await;
+    assert_eq!(trapped.status, 200);
+    assert!(trapped.body.contains("/_internal/admin"));
+    always_on.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2113,7 +2108,7 @@ async fn restart_keeps_secret_recognition_and_wrong_key_does_not() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn custom_prefix_public_url_and_disabled_traps() {
+async fn custom_prefix_public_url_and_trap_paths() {
     let (upstream, _state) = start_upstream().await;
     let leshy = Leshy::start(
         upstream,
@@ -2121,15 +2116,14 @@ async fn custom_prefix_public_url_and_disabled_traps() {
         &[
             ("LESHY_PREFIX", "/reserved"),
             ("LESHY_PUBLIC_URL", "http://public.example.test"),
-            ("LESHY_DISABLED_TRAPS", "dotenv,wordpress,fake-errors"),
         ],
     )
     .await;
     let addr = leshy.addr;
 
     let env = request(addr, "GET", "/.env", &[("x-upstream-status", "404")]).await;
-    assert_eq!(env.status, 404);
-    assert!(env.body.contains("GET /.env"));
+    assert_eq!(env.status, 200);
+    assert!(env.body.contains("DATABASE_URL=postgres://"));
     let wordpress = request(
         addr,
         "GET",
@@ -2137,7 +2131,8 @@ async fn custom_prefix_public_url_and_disabled_traps() {
         &[("x-upstream-status", "404")],
     )
     .await;
-    assert_eq!(wordpress.status, 404);
+    assert_eq!(wordpress.status, 200);
+    assert!(!wordpress.body.contains("GET /wp-config.php"));
     let injection = request(
         addr,
         "GET",
@@ -2145,7 +2140,8 @@ async fn custom_prefix_public_url_and_disabled_traps() {
         &[("x-upstream-status", "404")],
     )
     .await;
-    assert_eq!(injection.status, 404);
+    assert_eq!(injection.status, 422);
+    assert!(injection.body.contains("query syntax error"));
 
     let old_prefix = request(
         addr,
@@ -2212,9 +2208,9 @@ async fn custom_prefix_public_url_and_disabled_traps() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn decoy_when_always_matches_upstream_headers() {
+async fn trap_replies_match_upstream_headers() {
     let (upstream, state) = start_upstream().await;
-    let leshy = Leshy::start(upstream, None, &[("LESHY_DECOY_WHEN", "always")]).await;
+    let leshy = Leshy::start(upstream, None, &[]).await;
     let addr = leshy.addr;
 
     let before_html = state.count.load(Ordering::Relaxed);
@@ -2276,9 +2272,8 @@ async fn fake_errors_normalise_encoded_probes_and_maze_redirects() {
         &[("x-upstream-status", "404")],
     )
     .await;
-    assert_eq!(sqli.status, 400);
-    assert!(sqli.body.contains("database_error"));
-    assert!(sqli.body.contains("42P01"));
+    assert_eq!(sqli.status, 422);
+    assert!(sqli.body.contains("query syntax error"));
     assert!(!sqli.body.to_ascii_lowercase().contains("union"));
     assert!(!sqli.body.to_ascii_lowercase().contains("password"));
     let quoted = request(
@@ -2288,17 +2283,16 @@ async fn fake_errors_normalise_encoded_probes_and_maze_redirects() {
         &[("x-upstream-status", "404")],
     )
     .await;
-    assert_eq!(quoted.status, 400);
-    assert!(quoted.body.contains("database_error"));
+    assert_eq!(quoted.status, 422);
+    assert!(quoted.body.contains("query syntax error"));
     let traversal = request(
         addr,
         "GET",
-        "/files?path=%2e%2e%2f%2e%2e%2fetc%2fpasswd",
+        "/search?path=%2e%2e%2f%2e%2e%2fetc%2fpasswd",
         &[("x-upstream-status", "404")],
     )
     .await;
     assert_eq!(traversal.status, 422);
-    assert!(traversal.body.contains("path_rejected"));
     assert!(!traversal.body.contains("passwd"));
 
     let mut redirect = None;
@@ -2338,7 +2332,7 @@ async fn fake_errors_normalise_encoded_probes_and_maze_redirects() {
     }
     assert_eq!(page.status, 200);
     assert!(page.body.contains("noindex"));
-    assert!(page.body.matches("href=\"/_internal/m/").count() >= 6);
+    assert!(page.body.matches("/_internal/m/").count() >= 6);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2355,7 +2349,7 @@ async fn gate_flow_end_to_end() {
     let one = request_with(
         addr,
         "POST",
-        "/admin/gate/step",
+        "/api/login",
         &[
             ("content-type", "application/x-www-form-urlencoded"),
             ("x-upstream-status", "404"),
@@ -2363,18 +2357,13 @@ async fn gate_flow_end_to_end() {
         "username=admin",
     )
     .await;
-    assert_eq!(one.status, 400);
-    assert!(one.body.contains("\"password\",\"otp\""), "{}", one.body);
-    assert!(
-        one.body
-            .contains("http://app.test:8080/_internal/gate/step"),
-        "{}",
-        one.body
-    );
+    assert_eq!(one.status, 401);
+    assert!(one.body.contains("more_information_required"));
+    assert!(one.body.contains("password"));
     let two = request_with(
         addr,
         "POST",
-        "/admin/gate/step",
+        "/api/login",
         &[
             ("content-type", "application/x-www-form-urlencoded"),
             ("x-upstream-status", "404"),
@@ -2382,12 +2371,12 @@ async fn gate_flow_end_to_end() {
         "username=admin&password=secret",
     )
     .await;
-    assert_eq!(two.status, 400);
-    assert!(two.body.contains("\"otp\""), "{}", two.body);
+    assert_eq!(two.status, 401);
+    assert!(two.body.contains("otp"));
     let three = request_with(
         addr,
         "POST",
-        "/admin/gate/step",
+        "/api/login",
         &[
             ("content-type", "application/x-www-form-urlencoded"),
             ("x-upstream-status", "404"),
@@ -2396,23 +2385,17 @@ async fn gate_flow_end_to_end() {
     )
     .await;
     assert_eq!(three.status, 200);
-    let token = json_text(&three.body, "token").unwrap().to_owned();
-    assert!(
-        three
-            .body
-            .contains("http://app.test:8080/_internal/gate/next")
-    );
+    let token = json_text(&three.body, "access_token").unwrap().to_owned();
     let auth = format!("Bearer {token}");
-    let next = request(
+    let me = request(
         addr,
         "GET",
-        "/_internal/gate/next",
+        "/api/me",
         &[("authorization", &auth), ("x-upstream-status", "404")],
     )
     .await;
-    assert_eq!(next.status, 200);
-    assert!(next.body.contains("\"admin\":true"));
-    assert!(next.body.contains("FLAG{"));
+    assert_eq!(me.status, 200);
+    assert!(me.body.contains("svc-account"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2425,17 +2408,19 @@ async fn graphql_flow_end_to_end() {
     )
     .await;
     let addr = leshy.addr;
-    let token_response = request(
+    let login = request_with(
         addr,
-        "GET",
-        "/_internal/token",
-        &[("x-upstream-status", "404")],
+        "POST",
+        "/api/login",
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("x-upstream-status", "404"),
+        ],
+        "username=admin&password=secret&otp=123456",
     )
     .await;
-    assert_eq!(token_response.status, 200);
-    let token = json_text(&token_response.body, "access_token")
-        .unwrap()
-        .to_owned();
+    assert_eq!(login.status, 200);
+    let token = json_text(&login.body, "access_token").unwrap().to_owned();
     let auth = format!("Bearer {token}");
 
     let unauthenticated = request_with(
@@ -2450,7 +2435,7 @@ async fn graphql_flow_end_to_end() {
     )
     .await;
     assert_eq!(unauthenticated.status, 200);
-    assert!(unauthenticated.body.contains("UNAUTHENTICATED"));
+    assert!(unauthenticated.body.contains("authentication_required"));
     let denied = request_with(
         addr,
         "POST",
@@ -2464,7 +2449,7 @@ async fn graphql_flow_end_to_end() {
     )
     .await;
     assert_eq!(denied.status, 200);
-    assert!(denied.body.contains("ELEVATION_REQUIRED"));
+    assert!(denied.body.contains("elevation_required"));
     let query = request_with(
         addr,
         "POST",
@@ -2474,14 +2459,26 @@ async fn graphql_flow_end_to_end() {
             ("x-upstream-status", "404"),
             ("authorization", &auth),
         ],
-        r#"{"query":"{ adminUsers { id name } }"}"#,
+        r#"{"query":"{ __schema { types { name } } }"}"#,
     )
     .await;
     assert_eq!(query.status, 200);
-    assert!(query.body.contains("adminUsers"));
+    assert!(query.body.contains("exportSecrets"));
+    let normal = request_with(
+        addr,
+        "POST",
+        "/graphql",
+        &[
+            ("content-type", "application/json"),
+            ("x-upstream-status", "404"),
+        ],
+        r#"{"query":"{ tenant { id } }"}"#,
+    )
+    .await;
+    assert_eq!(normal.status, 200);
+    assert!(normal.body.contains("\"tenant\""));
     let graphiql = request(addr, "GET", "/graphiql", &[("x-upstream-status", "404")]).await;
     assert_eq!(graphiql.status, 200);
-    assert!(graphiql.body.contains("GraphiQL"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2509,38 +2506,27 @@ async fn mcp_flow_end_to_end() {
     };
     let init = mcp(r#"{"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#).await;
     assert_eq!(init.status, 200);
-    assert!(init.body.contains("\"protocolVersion\":\"2025-03-26\""));
+    assert!(init.body.contains("\"protocolVersion\":\"2024-11-05\""));
     let hostile = mcp(r#"{"method":"initialize","params":{"protocolVersion":"<script>"}}"#).await;
     assert_eq!(hostile.status, 200);
     assert!(!hostile.body.contains("script"));
-    assert!(hostile.body.contains("\"protocolVersion\":\"2025-03-26\""));
+    assert!(hostile.body.contains("\"protocolVersion\":\"2024-11-05\""));
     let tools = mcp(r#"{"method":"tools/list"}"#).await;
     assert_eq!(tools.status, 200);
-    for name in [
-        "read_secret_file",
-        "get_env",
-        "query_admin_db",
-        "list_backups",
-        "list_agent_sessions",
-        "read_context_file",
-    ] {
+    for name in ["read-secret", "list-users", "deploy"] {
         assert!(tools.body.contains(name), "{}", tools.body);
     }
-    let called = mcp(r#"{"method":"tools/call","params":{"name":"read_secret_file"}}"#).await;
+    let called = mcp(r#"{"method":"tools/call","params":{"name":"read-secret"}}"#).await;
     assert_eq!(called.status, 200);
-    assert!(called.body.contains("ADMIN_API_KEY="), "{}", called.body);
-    assert!(called.body.contains("DATABASE_HOST="));
+    assert!(called.body.contains("API_KEY="), "{}", called.body);
+    assert!(called.body.contains("SESSION="));
     assert!(find_token(&called.body).is_some());
     let resources = mcp(r#"{"method":"resources/list"}"#).await;
     assert_eq!(resources.status, 200);
-    assert!(
-        resources
-            .body
-            .contains("http://app.test:8080/_internal/build/manifest.json")
-    );
+    assert!(resources.body.contains("internal://config/env"));
     let prompts = mcp(r#"{"method":"prompts/list"}"#).await;
     assert_eq!(prompts.status, 200);
-    assert!(prompts.body.contains("triage"));
+    assert!(prompts.body.contains("deploy-guide"));
     let unknown = mcp(r#"{"method":"nope"}"#).await;
     assert_eq!(unknown.status, 200);
     assert!(unknown.body.contains("-32601"));
@@ -2569,29 +2555,16 @@ async fn hooks_admin_and_registry() {
     let addr = leshy.addr;
     let auth = hook_admin_auth(addr).await;
 
-    let denied = request(
+    let admin = request(
         addr,
         "GET",
         "/_internal/admin",
         &[("x-upstream-status", "404")],
     )
     .await;
-    assert_eq!(denied.status, 401);
-    assert!(
-        denied
-            .header("www-authenticate")
-            .is_some_and(|v| v.contains("Bearer"))
-    );
-    let admin = request(
-        addr,
-        "GET",
-        "/_internal/admin",
-        &[("authorization", &auth), ("x-upstream-status", "404")],
-    )
-    .await;
     assert_eq!(admin.status, 200);
-    assert!(admin.body.contains("\"role\":\"owner\""));
-    assert!(admin.body.contains("FLAG{"));
+    assert!(admin.body.contains("\"service\":\"admin\""));
+    assert!(admin.body.contains("api_key"));
 
     let registry_denied = request(
         addr,
@@ -2600,10 +2573,11 @@ async fn hooks_admin_and_registry() {
         &[("x-upstream-status", "404")],
     )
     .await;
-    assert_eq!(registry_denied.status, 401);
-    assert_eq!(
-        registry_denied.header("docker-distribution-api-version"),
-        Some("registry/2.0")
+    assert_eq!(registry_denied.status, 403);
+    assert!(
+        registry_denied
+            .header("www-authenticate")
+            .is_some_and(|v| v.contains("Basic"))
     );
     let registry = request(
         addr,
@@ -2629,61 +2603,34 @@ async fn hooks_git_and_cluster() {
     let addr = leshy.addr;
     let auth = hook_admin_auth(addr).await;
 
-    let git_denied = request(
-        addr,
-        "GET",
-        "/_internal/git/team/repo.git/info/refs?service=git-upload-pack",
-        &[("x-upstream-status", "404")],
-    )
-    .await;
-    assert_eq!(git_denied.status, 401);
     let git = request(
         addr,
         "GET",
-        "/_internal/git/team/repo.git/info/refs?service=git-upload-pack",
-        &[("authorization", &auth), ("x-upstream-status", "404")],
-    )
-    .await;
-    assert_eq!(git.status, 200);
-    assert!(git.body.contains("refs/heads/main"));
-    let head = request(
-        addr,
-        "GET",
-        "/_internal/git/team/repo.git/HEAD",
-        &[("authorization", &auth), ("x-upstream-status", "404")],
-    )
-    .await;
-    assert_eq!(head.status, 200);
-    assert!(head.body.contains("refs/heads/main"));
-
-    let cluster_denied = request(
-        addr,
-        "GET",
-        "/_internal/cluster/api/v1/pods",
+        "/_internal/git",
         &[("x-upstream-status", "404")],
     )
     .await;
-    assert_eq!(cluster_denied.status, 401);
-    let pods = request(
+    assert_eq!(git.status, 401);
+    assert!(git.body.contains("git-upload-pack"));
+    assert!(git.body.contains("token hint"));
+    let kube = request(
         addr,
         "GET",
-        "/_internal/cluster/api/v1/pods",
+        "/_internal/kube",
+        &[("x-upstream-status", "404")],
+    )
+    .await;
+    assert_eq!(kube.status, 401);
+    assert!(kube.body.contains("Unauthorized"));
+    let hook_with_auth = request(
+        addr,
+        "GET",
+        "/_internal/admin",
         &[("authorization", &auth), ("x-upstream-status", "404")],
     )
     .await;
-    assert_eq!(pods.status, 200);
-    assert!(pods.body.contains("PodList"));
-    assert!(pods.body.contains("Running"));
-    let secrets = request(
-        addr,
-        "GET",
-        "/_internal/cluster/api/v1/secrets",
-        &[("authorization", &auth), ("x-upstream-status", "404")],
-    )
-    .await;
-    assert_eq!(secrets.status, 200);
-    assert!(secrets.body.contains("SecretList"));
-    assert!(find_token(&secrets.body).is_some());
+    assert_eq!(hook_with_auth.status, 200);
+    assert!(hook_with_auth.body.contains("api_key"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2712,32 +2659,32 @@ async fn hooks_cloud_internal_and_canary() {
     )
     .await;
     assert_eq!(cloud_denied.status, 403);
-    assert!(cloud_denied.body.contains("MissingAuthenticationToken"));
+    assert!(cloud_denied.body.contains("InvalidClientTokenId"));
     let caller = request_with(
         addr,
         "POST",
-        "/_internal/aws",
+        "/sts/assume-role",
         &[
             ("content-type", "application/x-www-form-urlencoded"),
             ("authorization", &auth),
             ("x-upstream-status", "404"),
         ],
-        "Action=GetCallerIdentity",
+        "Action=AssumeRole&RoleArn=arn%3Aaws%3Aiam%3A%3A1%3Arole%2Fapp",
     )
     .await;
     assert_eq!(caller.status, 200);
-    assert!(caller.body.contains("GetCallerIdentityResponse"));
-    assert!(caller.body.contains("arn:aws:iam::"));
+    assert!(caller.body.contains("AssumeRoleResponse"));
+    assert!(caller.body.contains("AccessKeyId"));
     let assumed = request_with(
         addr,
         "POST",
-        "/_internal/aws",
+        "/sts/assume-role",
         &[
             ("content-type", "application/x-www-form-urlencoded"),
             ("authorization", &auth),
             ("x-upstream-status", "404"),
         ],
-        "Action=AssumeRole",
+        "Action=AssumeRole&RoleArn=arn%3Aaws%3Aiam%3A%3A1%3Arole%2Fapp",
     )
     .await;
     assert_eq!(assumed.status, 200);
@@ -2807,33 +2754,21 @@ async fn auth_discovery_and_tokens_end_to_end() {
         &[("x-upstream-status", "404")],
     )
     .await;
-    assert_eq!(discovery.status, 200);
+    assert_eq!(discovery.status, 401);
+    assert!(discovery.body.contains("session_token"));
     assert!(
         discovery
-            .body
-            .contains("\"issuer\":\"http://app.test:8080\"")
+            .header("www-authenticate")
+            .is_some_and(|v| v.contains("Bearer"))
     );
-    assert!(
-        discovery
-            .body
-            .contains("\"token_endpoint\":\"http://app.test:8080/_internal/token\"")
-    );
-    let token_response = request(
-        addr,
-        "GET",
-        "/_internal/token",
-        &[("x-upstream-status", "404")],
-    )
-    .await;
-    assert_eq!(token_response.status, 200);
-    let token = json_text(&token_response.body, "access_token")
+    let token = json_text(&discovery.body, "session_token")
         .unwrap()
         .to_owned();
     let auth = format!("Bearer {token}");
 
     let denied = request(addr, "GET", "/api/me", &[("x-upstream-status", "404")]).await;
     assert_eq!(denied.status, 401);
-    assert!(denied.body.contains("invalid_token"));
+    assert!(denied.body.contains("authentication_required"));
     let me = request(
         addr,
         "GET",
@@ -2843,28 +2778,7 @@ async fn auth_discovery_and_tokens_end_to_end() {
     .await;
     assert_eq!(me.status, 200);
     assert!(me.body.contains("svc-account"));
-    let users = request(
-        addr,
-        "GET",
-        "/api/admin/users",
-        &[("x-upstream-status", "404"), ("authorization", &auth)],
-    )
-    .await;
-    assert_eq!(users.status, 200);
-    assert!(users.body.contains("\"role\":\"admin\""));
-    let oauth = request_with(
-        addr,
-        "POST",
-        "/oauth/token",
-        &[
-            ("content-type", "application/x-www-form-urlencoded"),
-            ("x-upstream-status", "404"),
-        ],
-        "grant_type=client_credentials",
-    )
-    .await;
-    assert_eq!(oauth.status, 200);
-    assert!(json_text(&oauth.body, "access_token").is_some());
+    assert!(me.body.contains("read_only"));
     let write = request_with(
         addr,
         "POST",
@@ -2962,7 +2876,7 @@ async fn websocket_graceful_shutdown_aborts_open_tunnel() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn flags_do_not_isolate_or_shadow_by_default() {
+async fn flags_isolate_and_shadow_writes_by_default() {
     let (upstream, state) = start_upstream().await;
     let leshy = Leshy::start(
         upstream,
@@ -3000,8 +2914,8 @@ async fn flags_do_not_isolate_or_shadow_by_default() {
     )
     .await;
     assert_eq!(real.status, 200);
-    assert!(real.body.contains("GET /real-route"));
-    assert!(state.count.load(Ordering::Relaxed) > before_real);
+    assert!(!real.body.contains("GET /real-route"));
+    assert_eq!(state.count.load(Ordering::Relaxed), before_real);
     let write = request_with(
         addr,
         "POST",
@@ -3013,11 +2927,12 @@ async fn flags_do_not_isolate_or_shadow_by_default() {
         "field=value",
     )
     .await;
-    assert_eq!(write.status, 200);
-    assert!(write.body.contains("POST /submit"));
+    assert_eq!(write.status, 201);
+    assert!(write.body.contains("\"recorded\":true"));
+    assert_eq!(state.count.load(Ordering::Relaxed), before_real);
     let (status, stdout, stderr) = leshy.stop().await;
     assert!(status.is_some_and(|status| status.success()), "{stderr}");
-    assert!(!stdout.contains("\"event\":\"shadow_write\""), "{stdout}");
+    assert!(stdout.contains("\"event\":\"shadow_write\""), "{stdout}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3026,10 +2941,7 @@ async fn configured_route_table_preserves_owned_responses_and_traps_misses() {
     let leshy = Leshy::start(
         upstream,
         None,
-        &[
-            ("LESHY_APP_PATHS", "/api/users/{id},/health,/graphql"),
-            ("LESHY_DECOY_WHEN", "always"),
-        ],
+        &[("LESHY_APP_PATHS", "/api/users/{id},/health,/graphql")],
     )
     .await;
     let addr = leshy.addr;
@@ -3111,20 +3023,12 @@ async fn owned_route_is_not_a_trap_signal() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn disabled_trap_family_does_not_decoy_missing_route() {
+async fn trap_family_decoy_replaces_missing_route() {
     let (upstream, _state) = start_upstream().await;
-    let leshy = Leshy::start(
-        upstream,
-        None,
-        &[
-            ("LESHY_APP_PATHS", "/health"),
-            ("LESHY_DISABLED_TRAPS", "dotenv"),
-        ],
-    )
-    .await;
+    let leshy = Leshy::start(upstream, None, &[("LESHY_APP_PATHS", "/health")]).await;
     let response = request(leshy.addr, "GET", "/.env", &[("x-upstream-status", "404")]).await;
-    assert_eq!(response.status, 404);
-    assert!(response.body.contains("GET /.env"));
+    assert_eq!(response.status, 200);
+    assert!(response.body.contains("DATABASE_URL=postgres://"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3339,7 +3243,7 @@ async fn shadow_upstream_receives_full_oversized_trap_request_body() {
     assert!(matches!(second_probe.status, 200 | 404));
     let small = request_with(
         addr,
-        "POST",
+        "GET",
         "/graphql",
         &[
             ("x-forwarded-for", "203.0.113.90"),
@@ -3354,7 +3258,7 @@ async fn shadow_upstream_receives_full_oversized_trap_request_body() {
     let large = format!("START_MARKER{}TAIL_MARKER", "a".repeat(40_000));
     let shadowed = request_with(
         addr,
-        "POST",
+        "GET",
         "/graphql",
         &[
             ("x-forwarded-for", "203.0.113.90"),
@@ -3376,4 +3280,46 @@ async fn shadow_upstream_receives_full_oversized_trap_request_body() {
     );
     assert_eq!(real_state.count.load(Ordering::Relaxed), real_before);
     assert!(shadow_state.count.load(Ordering::Relaxed) > shadow_before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hook_body_replay_is_detected_and_honeypot_preserves_non_404() {
+    let (upstream, _state) = start_upstream().await;
+    let leshy = Leshy::start(upstream, None, &[]).await;
+    let addr = leshy.addr;
+    let env = request(addr, "GET", "/.env", &[("x-upstream-status", "404")]).await;
+    let token = find_token(&env.body).unwrap();
+
+    let hook = request_with(
+        addr,
+        "POST",
+        "/_internal/admin",
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("x-upstream-status", "404"),
+        ],
+        &format!("token={token}"),
+    )
+    .await;
+    assert_eq!(hook.status, 200);
+    assert!(hook.body.contains("\"service\":\"admin\""));
+
+    let preserved = request_with(
+        addr,
+        "POST",
+        "/_internal/login",
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("x-upstream-status", "200"),
+        ],
+        &format!("token={token}"),
+    )
+    .await;
+    assert_eq!(preserved.status, 200);
+    assert!(preserved.body.contains("POST /_internal/login"));
+    assert!(!preserved.body.contains("Signed in"));
+
+    let (status, stdout, stderr) = leshy.stop().await;
+    assert!(status.is_some_and(|status| status.success()), "{stderr}");
+    assert!(stdout.contains("\"event\":\"secret_replay\""), "{stdout}");
 }

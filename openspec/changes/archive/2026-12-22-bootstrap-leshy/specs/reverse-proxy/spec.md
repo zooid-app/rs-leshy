@@ -1,6 +1,3 @@
-## Purpose
-Forward HTTP/1.1 and WebSocket traffic to one upstream with header hygiene, timeouts, connection limits and graceful shutdown.
-
 ## ADDED Requirements
 
 ### Requirement: Requests are forwarded unchanged

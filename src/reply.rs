@@ -1,47 +1,82 @@
-//! spec: openspec/changes/bootstrap-leshy/specs/decoys/spec.md
+//! spec: openspec/specs/decoys/spec.md
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reply {
     pub status: u16,
+    pub content_type: String,
+    pub body: Vec<u8>,
     pub headers: Vec<(String, String)>,
-    pub body: String,
+    pub delay_ms: u64,
+    pub trickle: bool,
 }
 
 impl Reply {
     pub fn new(status: u16, content_type: &str, body: impl Into<String>) -> Self {
-        let headers = vec![
-            ("Content-Type".to_owned(), content_type.to_owned()),
-            ("Cache-Control".to_owned(), "no-store".to_owned()),
-        ];
         Self {
             status,
-            headers,
-            body: body.into(),
+            content_type: content_type.to_owned(),
+            body: body.into().into_bytes(),
+            headers: vec![
+                ("Cache-Control".to_owned(), "no-store".to_owned()),
+                ("X-Content-Type-Options".to_owned(), "nosniff".to_owned()),
+            ],
+            delay_ms: 0,
+            trickle: false,
         }
     }
 
-    pub fn html(status: u16, body: impl Into<String>) -> Self {
-        Self::new(status, "text/html; charset=utf-8", body)
-    }
-
-    pub fn text(status: u16, body: impl Into<String>) -> Self {
-        Self::new(status, "text/plain; charset=utf-8", body)
-    }
-
-    pub fn json(status: u16, body: impl Into<String>) -> Self {
-        Self::new(status, "application/json", body)
+    #[must_use]
+    pub fn bytes(status: u16, content_type: &str, body: Vec<u8>) -> Self {
+        Self::new(status, content_type, "").with_body(body)
     }
 
     #[must_use]
-    pub fn with_header(mut self, name: &str, value: impl Into<String>) -> Self {
-        self.headers.push((name.to_owned(), value.into()));
+    pub fn with_body(mut self, body: Vec<u8>) -> Self {
+        self.body = body;
         self
     }
 
-    pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
+    #[must_use]
+    pub fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_owned(), value.to_owned()));
+        self
+    }
+
+    #[must_use]
+    pub fn delay(mut self, delay_ms: u64) -> Self {
+        self.delay_ms = delay_ms;
+        self
+    }
+
+    #[must_use]
+    pub fn trickle(mut self) -> Self {
+        self.trickle = true;
+        self
+    }
+
+    pub fn body_text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Reply;
+
+    #[test]
+    fn decoys_are_uncacheable_by_default() {
+        let reply = Reply::new(200, "text/plain", "hello");
+        assert!(
+            reply
+                .headers
+                .iter()
+                .any(|(name, value)| name == "Cache-Control" && value == "no-store")
+        );
+        assert!(
+            reply
+                .headers
+                .iter()
+                .any(|(name, _)| name == "X-Content-Type-Options")
+        );
     }
 }

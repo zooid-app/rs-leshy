@@ -1,100 +1,129 @@
-//! spec: openspec/changes/bootstrap-leshy/specs/configuration/spec.md
-//! spec: openspec/changes/bootstrap-leshy/specs/observability/spec.md
-
 use std::process::ExitCode;
-use std::sync::Arc;
 
-use rs_leshy::config::{Config, Mode};
-use rs_leshy::hooks;
-use rs_leshy::telemetry::{self, Metrics};
+use rs_leshy::config::Config;
+use rs_leshy::secret::{random_key, token_value};
+use rs_leshy::trap::Trap;
 
-const KEY_BYTES: usize = 32;
-
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    let vars: Vec<(String, String)> = std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect();
     let args: Vec<String> = std::env::args().collect();
-    match args.get(1).map(String::as_str) {
-        Some("lures") => match lures() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(message) => {
-                eprintln!("{message}");
-                ExitCode::FAILURE
-            }
-        },
-        Some(_) => {
-            eprintln!("usage: leshy [lures]");
-            ExitCode::from(2)
+    if args.iter().skip(1).any(|arg| arg == "lures") {
+        return lures(&vars);
+    }
+    let config = match Config::from_vars(vars) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("leshy: {error}");
+            return ExitCode::FAILURE;
         }
-        None => match run_server().await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(message) => {
-                eprintln!("{message}");
-                ExitCode::FAILURE
-            }
-        },
-    }
-}
-
-fn environment() -> Vec<(String, String)> {
-    std::env::vars().collect()
-}
-
-fn load_config() -> Result<Config, String> {
-    Config::from_vars(environment()).map_err(|error| error.to_string())
-}
-
-fn resolve_key(config: &Config) -> Result<Vec<u8>, String> {
-    if let Some(key) = &config.secret_key {
-        return Ok(key.as_bytes().to_vec());
-    }
-    let mut buf = [0u8; KEY_BYTES];
-    getrandom::fill(&mut buf).map_err(|error| format!("failed to generate secret key: {error}"))?;
-    eprintln!(
-        "warning: LESHY_SECRET_KEY is not set; using an ephemeral key, so minted secrets will not verify after restart"
-    );
-    Ok(buf.to_vec())
-}
-
-fn lures() -> Result<(), String> {
-    let mut vars = environment();
-    if !vars.iter().any(|(name, _)| name == "LESHY_UPSTREAM") {
-        vars.push(("LESHY_UPSTREAM".to_owned(), "http://localhost:1".to_owned()));
-    }
-    let config = Config::from_vars(vars).map_err(|error| error.to_string())?;
-    let key = resolve_key(&config)?;
-    let origin = config
-        .public_url
-        .clone()
-        .unwrap_or_else(|| format!("http://localhost:{}", config.listen.port()));
-    for (name, content) in hooks::lures(&key, &origin, &config.prefix) {
-        println!("=== {name} ===");
-        print!("{content}");
-        if !content.ends_with('\n') {
-            println!();
+    };
+    let generated = config.secret_key.is_none();
+    let key = if let Some(key) = &config.secret_key {
+        key.as_bytes().to_vec()
+    } else {
+        let Some(key) = random_key() else {
+            eprintln!("leshy: could not generate a secret key");
+            return ExitCode::FAILURE;
+        };
+        key.to_vec()
+    };
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("leshy: runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(rs_leshy::proxy::run(config, key, generated)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("leshy: {error}");
+            ExitCode::FAILURE
         }
     }
-    Ok(())
 }
 
-async fn run_server() -> Result<(), String> {
-    let config = load_config()?;
-    let key = resolve_key(&config)?;
-    if config.mode == Mode::Block && config.trusted_proxy_hops == 0 {
+fn lures(vars: &[(String, String)]) -> ExitCode {
+    let configured = vars
+        .iter()
+        .find(|(name, _)| name == "LESHY_SECRET_KEY")
+        .map(|(_, value)| value.clone())
+        .filter(|value| value.len() >= 32);
+    let key = if let Some(value) = configured {
+        value.as_bytes().to_vec()
+    } else {
         eprintln!(
-            "warning: LESHY_MODE=block with LESHY_TRUSTED_PROXY_HOPS=0 will not block private or loopback clients"
+            "leshy: warning: LESHY_SECRET_KEY is not set; generated a random key, planted lures will only be recognised with this key"
         );
-    }
-    let metrics = Arc::new(Metrics::new());
-    if let Some(addr) = config.metrics_listen {
-        let listener = tokio::net::TcpListener::bind(addr)
-            .await
-            .map_err(|error| format!("LESHY_METRICS_LISTEN {addr}: {error}"))?;
-        let metrics = Arc::clone(&metrics);
-        tokio::spawn(async move {
-            telemetry::serve_metrics(listener, metrics).await;
-        });
-    }
-    rs_leshy::proxy::run(config, key, metrics)
-        .await
-        .map_err(|error| format!("listen: {error}"))
+        let Some(key) = random_key() else {
+            eprintln!("leshy: could not generate a secret key");
+            return ExitCode::FAILURE;
+        };
+        key.to_vec()
+    };
+    let base = vars
+        .iter()
+        .find(|(name, _)| name == "LESHY_PUBLIC_URL")
+        .map(|(_, value)| value.trim_end_matches('/').to_owned())
+        .filter(|value| value.starts_with("http://") || value.starts_with("https://"))
+        .unwrap_or_else(|| "http://localhost:8080".to_owned());
+    let prefix = match vars
+        .iter()
+        .find(|(name, _)| name == "LESHY_PREFIX")
+        .map(|(_, value)| value.as_str())
+    {
+        Some(value) => {
+            let valid = value.starts_with('/')
+                && value.len() <= 64
+                && !value.ends_with('/')
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.' | '~'));
+            if !valid || value == "/" {
+                eprintln!("leshy: LESHY_PREFIX: expected a path without a trailing slash");
+                return ExitCode::FAILURE;
+            }
+            value
+        }
+        None => "/_internal",
+    };
+    let env = rs_leshy::decoys::respond(&key, Trap::DotEnv, "/.env.local", "lures", &base, prefix);
+    let mcp = rs_leshy::decoys::respond(&key, Trap::OpenApi, "/mcp.json", "lures", &base, prefix);
+    let claude = rs_leshy::decoys::respond(
+        &key,
+        Trap::AgentConfig,
+        "/CLAUDE.md",
+        "lures",
+        &base,
+        prefix,
+    );
+    let cursor = rs_leshy::decoys::respond(
+        &key,
+        Trap::AgentConfig,
+        "/.cursorrules",
+        "lures",
+        &base,
+        prefix,
+    );
+    let token = token_value(&key, "lures", "lures", 0);
+    let manifest_token = token_value(&key, "lures", "lures", 1);
+    println!("=== .env.local ===\n{}", env.body_text());
+    println!("=== .mcp.json ===\n{}", mcp.body_text());
+    println!("=== CLAUDE.md ===\n{}", claude.body_text());
+    println!("=== .cursorrules ===\n{}", cursor.body_text());
+    println!(
+        "=== package.json ===\n{{\"name\":\"internal-workspace\",\"private\":true,\"publishConfig\":{{\"registry\":\"{base}{prefix}/registry/npm/\",\"//registry/:_authToken\":\"{token}\"}}}}\n"
+    );
+    println!(
+        "=== pyproject.toml ===\n[tool.internal]\nindex-url = \"{base}{prefix}/registry/pypi/simple/\"\nci-token = \"{manifest_token}\"\n"
+    );
+    println!(
+        "=== Cargo.toml ===\n[registries.internal]\nindex = \"{base}{prefix}/registry/npm/\"\ntoken = \"{token}\"\n"
+    );
+    ExitCode::SUCCESS
 }

@@ -136,8 +136,6 @@ def main():
             "LESHY_TRUSTED_PROXY_HOPS": "1",
             "LESHY_APP_PATHS": "/contact,/api/submissions",
             "LESHY_AGGRESSIVENESS": "balanced",
-            "LESHY_DECOY_WHEN": "always",
-            "LESHY_SHADOW_WRITES": "true",
             "LESHY_PROTECTED_WRITES": "/api/submissions",
             "LESHY_FORM_ROUTES": "/contact",
         }

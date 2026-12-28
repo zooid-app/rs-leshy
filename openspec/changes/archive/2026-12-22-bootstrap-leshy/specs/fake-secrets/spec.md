@@ -1,6 +1,3 @@
-## Purpose
-Mint deterministic watermarked secrets for decoys and lures, recognise them on replay without storage, and plant lures outside the proxy.
-
 ## ADDED Requirements
 
 ### Requirement: Every fake secret is unique and traceable
@@ -29,6 +26,21 @@ The system SHALL recognise its own secrets in request headers, including decoded
 - **WHEN** a token has the right shape but a wrong watermark
 - **THEN** no replay event is emitted
 
+### Requirement: Token canary catches forgery
+The system SHALL mint JWTs for the fake API signed with HS256 using a deliberately weak key of low entropy derived from the deployment key, SHALL answer a minted token unchanged with a dull read-only answer and a replay event, and SHALL emit a `secret_forged` event at high confidence when a JWT's signature verifies under that key but the token was not minted by leshy. A forged token SHALL receive the same answer as a minted one. Verification SHALL be bounded by the header size limit and SHALL use only a strict base64url alphabet without building a JSON tree.
+
+#### Scenario: Replayed token
+- **WHEN** a client replays a leaked minted JWT unchanged
+- **THEN** it receives a read-only answer and a replay event
+
+#### Scenario: Forged token
+- **WHEN** a client cracks the weak key and signs a token with a wider scope
+- **THEN** a forged event is emitted at high confidence and the API answers as if the token were valid
+
+#### Scenario: Lookalike
+- **WHEN** a token is not signed with the weak key
+- **THEN** no forged event is emitted
+
 ### Requirement: The key is configurable
 The system SHALL use `LESHY_SECRET_KEY` when set, and otherwise generate a random key at startup and warn that replays will not be recognised after a restart.
 
@@ -48,7 +60,7 @@ The system SHALL shape each secret like an ordinary credential of the kind the d
 - **THEN** it is recognised
 
 ### Requirement: Common credential kinds are covered
-The system SHALL mint API keys, cloud access key pairs, signed JWTs, database connection strings, passwords, registry tokens, git remote credentials and canary URLs that point back through the proxy.
+The system SHALL mint API keys, cloud access key pairs for AWS, Azure and GCP including Azure client secrets and SAS tokens, signed JWTs, database connection strings, passwords, registry tokens, git remote credentials and canary URLs that point back through the proxy.
 
 #### Scenario: Canary URL
 - **WHEN** a client requests a URL that appeared only inside a decoy
@@ -56,6 +68,10 @@ The system SHALL mint API keys, cloud access key pairs, signed JWTs, database co
 
 #### Scenario: Password in a connection string
 - **WHEN** a client presents a minted password as Basic authorization
+- **THEN** a replay event is emitted
+
+#### Scenario: Cloud credential use
+- **WHEN** a client presents a minted Azure or GCP credential to a trap
 - **THEN** a replay event is emitted
 
 ### Requirement: Lures can be planted outside the proxy

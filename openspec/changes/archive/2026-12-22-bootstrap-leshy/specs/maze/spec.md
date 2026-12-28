@@ -1,6 +1,3 @@
-## Purpose
-Generate endless deterministic maze pages with paged datasets, optional tarpit delays and redirects, and advertise the maze through robots.txt and optional hidden links.
-
 ## ADDED Requirements
 
 ### Requirement: Generated text
@@ -22,6 +19,17 @@ The system SHALL answer 404 to a maze path it could not have generated.
 
 #### Scenario: Guessed path
 - **WHEN** a client invents a path under the maze prefix
+- **THEN** it receives 404
+
+### Requirement: Endless backup folders
+The system SHALL answer a generated backup folder and its nested folders, reached only through a staged error-page note, with plausible directory listings of files and deeper folders, streamed slowly when `LESHY_TARPIT_MS` is set, without storing any of it. Listings SHALL name the ordinary decoy files and `app.tar.gz`, `uploads.tar.gz`, `customers.json.gz` and `deploy-tools.tar.gz`; the last four are inert stubs to a browser and serve the killing traps only to automated clients, as described in `killing-traps`. Only generated paths SHALL exist.
+
+#### Scenario: Digging deeper
+- **WHEN** a client opens a folder in the copy and follows a nested folder
+- **THEN** it receives another listing with more folders and files
+
+#### Scenario: Invented folder
+- **WHEN** a client invents a path in the copy
 - **THEN** it receives 404
 
 ### Requirement: Tarpit delays are opt in and bounded
@@ -49,8 +57,8 @@ The system SHALL mark maze pages `noindex, nofollow` and SHALL disallow the maze
 - **WHEN** a crawler honours `robots.txt`
 - **THEN** it never enters the maze
 
-### Requirement: Hidden links are opt in
-The system SHALL, when `LESHY_INJECT_LINKS=true`, add invisible `nofollow` links, a head `link` element and an HTML comment pointing into the maze to uncompressed HTML of known bounded size, only for clients that are suspected or flagged, and never in `report` mode.
+### Requirement: Hidden links are always on
+The system SHALL add invisible `nofollow` links, a head `link` element and an HTML comment pointing into the maze to uncompressed HTML of known bounded size, only for clients that are suspected or flagged, and never in `report` mode, and SHALL include a comment pointing into the maze in any served `robots.txt`.
 
 #### Scenario: Ordinary browser
 - **WHEN** an unsuspected client loads a page

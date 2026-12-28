@@ -1,60 +1,72 @@
 # Alerting
 
-leshy writes one JSON object per line to stdout using the field names Google Cloud Logging maps automatically (`severity`, `message`, `time`, `httpRequest`, `jsonPayload`). Every security event has a fixed `event` field:
+Every security event is one JSON object per line on stdout. The fields `severity`, `message` and `httpRequest` match Google Cloud Logging's structured log field names, so the lines are directly searchable there and in any other JSON log pipeline. `client_ip`, `signals`, `confidence` and `first_seen_ms` are included so a log pipeline can build a firewall or WAF block list without parsing free text.
 
-- `secret_replay` at `severity=ERROR` with `token_ids`: a watermarked secret was presented back to the proxy.
-- `trap_hit` and `blocked` at `severity=WARNING`, with `trap`, `client_ip`, `signals`, `confidence`, `first_seen_time` and `actor_class` where they apply.
-- `wave`, `maze_depth`, `form_proof_missing` at `severity=WARNING`.
-- `probe`, `breadth`, `sequence`, `shadow_write`, `shadowed`, `delayed` at `severity=INFO`.
+Alert on these two event names, which are emitted at severity `ERROR`:
 
-`token_ids` holds the 32 hex identifiers, never the whole secret. Authorization headers, cookies and query strings are never logged. Client supplied values are escaped and truncated, so every event is exactly one valid JSON line.
+- `secret_replay`: a minted secret was used again, so somebody took it from a decoy.
+- `secret_forged`: a token was signed with the token canary's weak key but was not minted by leshy.
 
 ## Google Cloud Logging alert
 
-On GKE, Cloud Run or any VM that forwards stdout to Cloud Logging, `severity`, `message` and `httpRequest` are recognised as structured logging fields. Create the log-based alert policy from `deploy/gcp/secret-replay-alert.json` after replacing the notification channel placeholder:
+In Cloud Logging, create a log-based alert with this filter (replace the resource fields with the values for your deployment, for example a Compute Engine instance or GKE container):
 
-```sh
-gcloud alpha monitoring policies create \
-  --policy-from-file=deploy/gcp/secret-replay-alert.json
+```
+resource.type="gce_instance"
+AND severity>=ERROR
+AND jsonPayload.event="secret_replay"
 ```
 
-The policy condition is:
+To also catch forged token canaries in the same policy, use:
 
-```text
-severity>=WARNING AND jsonPayload.event="secret_replay"
+```
+resource.type="gce_instance"
+AND severity>=ERROR
+AND (jsonPayload.event="secret_replay" OR jsonPayload.event="secret_forged")
 ```
 
-To test it on a live project, first trigger a replay (request `/.env`, copy a 64 hex value from the response, send it back as `Authorization: Bearer <value>`), then read the event back:
+Set the aggregation window to 1 minute and alert on a count above 0. Group by `jsonPayload.client_ip` if you want one incident per address, and include `jsonPayload.trap`, `jsonPayload.confidence` and `jsonPayload.token_ids` in the notification body; never include the raw secret itself because it is not logged. The same filter works from `gcloud` when creating a log-based alert policy, or in a Log Router sink that forwards to a SIEM.
 
-```sh
-gcloud logging read 'jsonPayload.event="secret_replay"' --limit=10 --format=json
-```
+For a WAF block list, filter `severity>=ERROR AND jsonPayload.event=("secret_replay" OR "secret_forged")` and extract `jsonPayload.client_ip`; those addresses are usable directly as deny entries.
 
-To see who originally received a replayed secret, search the same project for the identifier:
+## Prometheus rule
 
-```sh
-gcloud logging read 'jsonPayload.event="trap_hit" AND jsonPayload.token_ids:"<id>"' --limit=10 --format=json
-```
-
-A local check of the JSON contract is in `tests/proxy_e2e.rs` (`events_metrics_and_replay`), which asserts the exact field names, one-line JSON framing, severity, identifier handling and that the whole secret and query string never appear. This workspace has no Google Cloud project or credentials, so the policy was validated as JSON and against the emitted event shape rather than applied to a live project.
-
-## Prometheus alert
-
-Run leshy with `LESHY_METRICS_LISTEN=127.0.0.1:9091` (never on the public port), scrape that listener, and load `deploy/prometheus/leshy-rules.yml`:
+Scrape `LESHY_METRICS_LISTEN` at `/metrics`. Metric labels never contain client supplied values. A minimal rule file:
 
 ```yaml
-scrape_configs:
-  - job_name: leshy
-    static_configs:
-      - targets: ["127.0.0.1:9091"]
-rule_files:
-  - deploy/prometheus/leshy-rules.yml
+groups:
+  - name: leshy
+    rules:
+      - alert: LeshySecretReplay
+        expr: increase(leshy_secret_replays_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: A fake secret minted by leshy was replayed
+      - alert: LeshySecretForgery
+        expr: increase(leshy_secret_forgeries_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: A token canary was forged with the weak key
+      - alert: LeshyBlockOrIsolation
+        expr: increase(leshy_requests_total{verdict=~"block|shadow"}[15m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: leshy is blocking or shadowing traffic
+      - alert: LeshyAttackWaves
+        expr: increase(leshy_attack_waves_total[15m]) > 3
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: Repeated attack waves are flagging clients
 ```
 
-The rules alert on `increase(leshy_secret_replays_total[5m]) > 0`, attack waves, blocked bursts and shadowed writes. Metric labels only contain built-in verdicts, trap families and actor classes, never client supplied values. Validate the rule file with:
+Also useful are `leshy_trap_hits_total`, `leshy_decoys_total`, `leshy_followups_total`, `leshy_shadowed_writes_total`, `leshy_delayed_responses_total`, `leshy_actors_total` and `leshy_requests_total`. The JSON log lines remain the durable record; metrics are per-process counters and reset on restart.
 
-```sh
-promtool check rules deploy/prometheus/leshy-rules.yml
-```
-
-The e2e suite exercises the metrics listener, `/healthz` and the counter names. The rule file was checked with `promtool` 3.17.0 (`SUCCESS: 4 rules found`).
+Note: the alert filter and rule expressions were checked against the field names and metric names emitted by the binary in local verification, but they were not deployed against a live Google Cloud project or a live Prometheus server in this environment.

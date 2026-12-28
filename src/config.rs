@@ -1,12 +1,11 @@
-//! spec: openspec/changes/bootstrap-leshy/specs/configuration/spec.md
+//! spec: openspec/specs/configuration/spec.md
 
 use std::cmp::Ordering;
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use crate::routes;
-use crate::trap::Trap;
 
 const PREFIX: &str = "LESHY_";
 const MIN_KEY_BYTES: usize = 32;
@@ -17,13 +16,6 @@ pub enum Mode {
     #[default]
     Decoy,
     Block,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum DecoyWhen {
-    #[default]
-    NotFound,
-    Always,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -130,30 +122,7 @@ fn masked_eq(net: &[u8], ip: &[u8], prefix: u8) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Switches {
-    pub breadcrumbs: bool,
-    pub inject_links: bool,
-    pub disruption: bool,
-}
-
-impl Default for Switches {
-    fn default() -> Self {
-        Self {
-            breadcrumbs: false,
-            inject_links: false,
-            disruption: true,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Actions {
-    pub isolate: bool,
-    pub shadow_writes: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Sequence {
+pub struct SequenceRule {
     pub first: String,
     pub second: String,
     pub window: Duration,
@@ -164,8 +133,10 @@ pub struct Config {
     pub upstream: String,
     pub listen: SocketAddr,
     pub metrics_listen: Option<SocketAddr>,
+    pub dashboard_listen: Option<SocketAddr>,
+    pub dashboard_retention: Duration,
+    pub dashboard_capacity: usize,
     pub mode: Mode,
-    pub decoy_when: DecoyWhen,
     pub aggressiveness: Aggressiveness,
     pub request_timeout: Duration,
     pub header_timeout: Duration,
@@ -176,8 +147,6 @@ pub struct Config {
     pub flag_ttl: Duration,
     pub flag_capacity: usize,
     pub secret_key: Option<SecretKey>,
-    pub disabled_traps: Vec<Trap>,
-    pub switches: Switches,
     pub wave_threshold: usize,
     pub wave_window: Duration,
     pub allow_cidrs: Vec<Cidr>,
@@ -186,9 +155,7 @@ pub struct Config {
     pub block_cidrs: Vec<Cidr>,
     pub ja4_header: Option<String>,
     pub tarpit: Option<Duration>,
-    pub inject_links: bool,
     pub decoy_hosts: Vec<String>,
-    pub actions: Actions,
     pub public_url: Option<String>,
     pub prefix: String,
     pub app_paths: Vec<String>,
@@ -196,7 +163,7 @@ pub struct Config {
     pub openapi_refresh: Duration,
     pub protected_writes: Vec<String>,
     pub form_routes: Vec<String>,
-    pub sequences: Vec<Sequence>,
+    pub sequences: Vec<SequenceRule>,
     pub shadow_upstream: Option<String>,
 }
 
@@ -230,8 +197,10 @@ impl Config {
             upstream: String::new(),
             listen: SocketAddr::from(([0, 0, 0, 0], 8080)),
             metrics_listen: None,
+            dashboard_listen: None,
+            dashboard_retention: Duration::from_hours(168),
+            dashboard_capacity: 1000,
             mode: Mode::default(),
-            decoy_when: DecoyWhen::default(),
             aggressiveness: Aggressiveness::default(),
             request_timeout: Duration::from_secs(30),
             header_timeout: Duration::from_secs(10),
@@ -242,8 +211,6 @@ impl Config {
             flag_ttl: Duration::from_secs(3600),
             flag_capacity: 10_000,
             secret_key: None,
-            disabled_traps: Vec::new(),
-            switches: Switches::default(),
             wave_threshold: 15,
             wave_window: Duration::from_secs(60),
             allow_cidrs: Vec::new(),
@@ -251,10 +218,8 @@ impl Config {
             allow_token: None,
             block_cidrs: Vec::new(),
             ja4_header: None,
-            tarpit: None,
-            inject_links: false,
+            tarpit: Some(Duration::from_millis(2000)),
             decoy_hosts: Vec::new(),
-            actions: Actions::default(),
             public_url: None,
             prefix: "/_internal".to_owned(),
             app_paths: Vec::new(),
@@ -277,83 +242,107 @@ impl Config {
     }
 
     fn set(&mut self, name: &str, value: &str) -> Result<(), ConfigError> {
-        let handled = self.set_addresses(name, value)?
-            || self.set_limits(name, value)?
+        if self.set_basic(name, value)?
+            || self.set_security(name, value)?
             || self.set_detection(name, value)?
             || self.set_deception(name, value)?
             || self.set_routes(name, value)?
-            || self.set_writes(name, value)?
-            || self.set_secrets(name, value)?;
-        if handled {
-            Ok(())
-        } else {
-            Err(ConfigError::Unknown(name.to_owned()))
+            || self.set_actions(name, value)?
+        {
+            return Ok(());
         }
+        Err(ConfigError::Unknown(name.to_owned()))
     }
 
-    fn set_addresses(&mut self, name: &str, value: &str) -> Result<bool, ConfigError> {
+    fn set_basic(&mut self, name: &str, value: &str) -> Result<bool, ConfigError> {
+        let invalid = |expected| ConfigError::Invalid {
+            name: name.to_owned(),
+            expected,
+        };
         match name {
             "LESHY_UPSTREAM" => {
-                self.upstream = parse_value(name, value, "http://host:port", upstream)?;
+                self.upstream = upstream(value).ok_or_else(|| invalid("http://host:port"))?;
             }
             "LESHY_LISTEN" => {
-                self.listen = parse_value(name, value, "ip:port", |v| v.parse().ok())?;
+                self.listen = value.parse().ok().ok_or_else(|| invalid("ip:port"))?;
             }
             "LESHY_METRICS_LISTEN" => {
-                self.metrics_listen =
-                    Some(parse_value(name, value, "ip:port", |v| v.parse().ok())?);
+                self.metrics_listen = Some(value.parse().ok().ok_or_else(|| invalid("ip:port"))?);
+            }
+            "LESHY_DASHBOARD_LISTEN" => {
+                self.dashboard_listen = Some(value.parse().ok().ok_or_else(|| invalid("ip:port"))?);
+            }
+            "LESHY_DASHBOARD_RETENTION_DAYS" => {
+                let days = positive(value)
+                    .and_then(|days| u64::try_from(days).ok())
+                    .and_then(|days| days.checked_mul(86_400))
+                    .ok_or_else(|| invalid("days > 0"))?;
+                self.dashboard_retention = Duration::from_secs(days);
+            }
+            "LESHY_DASHBOARD_CAPACITY" => {
+                self.dashboard_capacity = positive(value).ok_or_else(|| invalid("a number > 0"))?;
+            }
+            "LESHY_MODE" => {
+                self.mode = match value {
+                    "report" => Mode::Report,
+                    "decoy" => Mode::Decoy,
+                    "block" => Mode::Block,
+                    _ => return Err(invalid("report, decoy or block")),
+                };
+            }
+            "LESHY_AGGRESSIVENESS" => {
+                self.aggressiveness = match value {
+                    "safe" => Aggressiveness::Safe,
+                    "balanced" => Aggressiveness::Balanced,
+                    "aggressive" => Aggressiveness::Aggressive,
+                    _ => return Err(invalid("safe, balanced or aggressive")),
+                };
+            }
+            "LESHY_REQUEST_TIMEOUT_MS" => {
+                self.request_timeout = millis(value).ok_or_else(|| invalid("milliseconds > 0"))?;
+            }
+            "LESHY_HEADER_TIMEOUT_MS" => {
+                self.header_timeout = millis(value).ok_or_else(|| invalid("milliseconds > 0"))?;
+            }
+            "LESHY_IDLE_TIMEOUT_MS" => {
+                self.idle_timeout = millis(value).ok_or_else(|| invalid("milliseconds > 0"))?;
+            }
+            "LESHY_MAX_CONNECTIONS" => {
+                self.max_connections = positive(value).ok_or_else(|| invalid("a number > 0"))?;
+            }
+            "LESHY_MAX_HEADER_BYTES" => {
+                self.max_header_bytes = positive(value)
+                    .filter(|bytes| *bytes >= 8192)
+                    .ok_or_else(|| invalid("a number >= 8192"))?;
             }
             "LESHY_TRUSTED_PROXY_HOPS" => {
-                self.trusted_proxy_hops = parse_value(name, value, "a number", |v| v.parse().ok())?;
+                self.trusted_proxy_hops = value.parse().ok().ok_or_else(|| invalid("a number"))?;
             }
-            "LESHY_JA4_HEADER" => {
-                self.ja4_header = Some(parse_value(name, value, "a header name", |v| {
-                    let header = v.trim().to_ascii_lowercase();
-                    is_header_name(&header).then_some(header)
-                })?);
+            "LESHY_FLAG_TTL_SECS" => {
+                let secs = positive(value)
+                    .and_then(|secs| u64::try_from(secs).ok())
+                    .ok_or_else(|| invalid("seconds > 0"))?;
+                self.flag_ttl = Duration::from_secs(secs);
             }
-            "LESHY_PUBLIC_URL" => {
-                self.public_url = Some(parse_value(name, value, "http(s)://host[:port]", origin)?);
-            }
-            "LESHY_PREFIX" => {
-                self.prefix = parse_value(name, value, "an absolute path", prefix)?;
-            }
-            "LESHY_SHADOW_UPSTREAM" => {
-                self.shadow_upstream =
-                    Some(parse_value(name, value, "http://host:3000", upstream)?);
-            }
-            "LESHY_DECOY_HOSTS" => {
-                self.decoy_hosts = parse_value(name, value, "comma separated hosts", hosts)?;
+            "LESHY_FLAG_CAPACITY" => {
+                self.flag_capacity = positive(value).ok_or_else(|| invalid("a number > 0"))?;
             }
             _ => return Ok(false),
         }
         Ok(true)
     }
 
-    fn set_limits(&mut self, name: &str, value: &str) -> Result<bool, ConfigError> {
+    fn set_security(&mut self, name: &str, value: &str) -> Result<bool, ConfigError> {
+        let invalid = |expected| ConfigError::Invalid {
+            name: name.to_owned(),
+            expected,
+        };
         match name {
-            "LESHY_REQUEST_TIMEOUT_MS" => {
-                self.request_timeout = parse_value(name, value, "milliseconds > 0", millis)?;
-            }
-            "LESHY_HEADER_TIMEOUT_MS" => {
-                self.header_timeout = parse_value(name, value, "milliseconds > 0", millis)?;
-            }
-            "LESHY_IDLE_TIMEOUT_MS" => {
-                self.idle_timeout = parse_value(name, value, "milliseconds > 0", millis)?;
-            }
-            "LESHY_MAX_CONNECTIONS" => {
-                self.max_connections = parse_value(name, value, "a number > 0", positive)?;
-            }
-            "LESHY_MAX_HEADER_BYTES" => {
-                self.max_header_bytes = parse_value(name, value, "a number >= 8192", |v| {
-                    positive(v).filter(|bytes| *bytes >= 8192)
-                })?;
-            }
-            "LESHY_FLAG_TTL_SECS" => {
-                self.flag_ttl = parse_value(name, value, "seconds > 0", seconds)?;
-            }
-            "LESHY_FLAG_CAPACITY" => {
-                self.flag_capacity = parse_value(name, value, "a number > 0", positive)?;
+            "LESHY_SECRET_KEY" => {
+                if value.len() < MIN_KEY_BYTES {
+                    return Err(invalid("at least 32 bytes"));
+                }
+                self.secret_key = Some(SecretKey(value.to_owned()));
             }
             _ => return Ok(false),
         }
@@ -361,21 +350,43 @@ impl Config {
     }
 
     fn set_detection(&mut self, name: &str, value: &str) -> Result<bool, ConfigError> {
+        let invalid = |expected| ConfigError::Invalid {
+            name: name.to_owned(),
+            expected,
+        };
         match name {
-            "LESHY_ALLOW_CIDRS" => {
-                self.allow_cidrs = parse_value(name, value, "comma separated CIDRs", cidrs)?;
-            }
-            "LESHY_ALLOW_PATHS" => {
-                self.allow_paths = parse_value(name, value, "comma separated paths", paths)?;
-            }
-            "LESHY_BLOCK_CIDRS" => {
-                self.block_cidrs = parse_value(name, value, "comma separated CIDRs", cidrs)?;
-            }
             "LESHY_WAVE_THRESHOLD" => {
-                self.wave_threshold = parse_value(name, value, "a number > 0", positive)?;
+                self.wave_threshold = positive(value).ok_or_else(|| invalid("a number > 0"))?;
             }
             "LESHY_WAVE_WINDOW_SECS" => {
-                self.wave_window = parse_value(name, value, "seconds > 0", seconds)?;
+                let secs = positive(value)
+                    .and_then(|secs| u64::try_from(secs).ok())
+                    .ok_or_else(|| invalid("seconds > 0"))?;
+                self.wave_window = Duration::from_secs(secs);
+            }
+            "LESHY_ALLOW_CIDRS" => {
+                self.allow_cidrs = parse_list(value, Cidr::parse)
+                    .ok_or_else(|| invalid("a comma separated list of CIDRs"))?;
+            }
+            "LESHY_ALLOW_PATHS" => {
+                self.allow_paths = parse_list(value, path)
+                    .ok_or_else(|| invalid("a comma separated list of paths"))?;
+            }
+            "LESHY_ALLOW_TOKEN" => {
+                if value.len() < 16 || value.chars().any(char::is_whitespace) {
+                    return Err(invalid("at least 16 characters without spaces"));
+                }
+                self.allow_token = Some(value.to_owned());
+            }
+            "LESHY_BLOCK_CIDRS" => {
+                self.block_cidrs = parse_list(value, Cidr::parse)
+                    .ok_or_else(|| invalid("a comma separated list of CIDRs"))?;
+            }
+            "LESHY_JA4_HEADER" => {
+                if !header_token(value) {
+                    return Err(invalid("a header name"));
+                }
+                self.ja4_header = Some(value.to_ascii_lowercase());
             }
             _ => return Ok(false),
         }
@@ -383,55 +394,27 @@ impl Config {
     }
 
     fn set_deception(&mut self, name: &str, value: &str) -> Result<bool, ConfigError> {
+        let invalid = |expected| ConfigError::Invalid {
+            name: name.to_owned(),
+            expected,
+        };
         match name {
-            "LESHY_MODE" => {
-                self.mode = parse_value(name, value, "report, decoy or block", |v| match v {
-                    "report" => Some(Mode::Report),
-                    "decoy" => Some(Mode::Decoy),
-                    "block" => Some(Mode::Block),
-                    _ => None,
-                })?;
-            }
-            "LESHY_DECOY_WHEN" => {
-                self.decoy_when = parse_value(name, value, "not-found or always", |v| match v {
-                    "not-found" => Some(DecoyWhen::NotFound),
-                    "always" => Some(DecoyWhen::Always),
-                    _ => None,
-                })?;
-            }
-            "LESHY_AGGRESSIVENESS" => {
-                self.aggressiveness =
-                    parse_value(name, value, "safe, balanced or aggressive", |v| match v {
-                        "safe" => Some(Aggressiveness::Safe),
-                        "balanced" => Some(Aggressiveness::Balanced),
-                        "aggressive" => Some(Aggressiveness::Aggressive),
-                        _ => None,
-                    })?;
-            }
-            "LESHY_DISABLED_TRAPS" => {
-                self.disabled_traps =
-                    parse_value(name, value, "a comma separated list of trap ids", |v| {
-                        v.split(',')
-                            .map(str::trim)
-                            .filter(|id| !id.is_empty())
-                            .map(Trap::from_id)
-                            .collect::<Option<Vec<_>>>()
-                    })?;
-            }
-            "LESHY_BREADCRUMBS" => {
-                self.switches.breadcrumbs = parse_value(name, value, "true or false", parse_bool)?;
-            }
-            "LESHY_INJECT_LINKS" => {
-                self.switches.inject_links = parse_value(name, value, "true or false", parse_bool)?;
-            }
-            "LESHY_DISRUPTION" => {
-                self.switches.disruption = parse_value(name, value, "true or false", parse_bool)?;
-            }
-            "LESHY_ISOLATE" => {
-                self.actions.isolate = parse_value(name, value, "true or false", parse_bool)?;
-            }
             "LESHY_TARPIT_MS" => {
-                self.tarpit = Some(parse_value(name, value, "milliseconds > 0", millis)?);
+                let millis = value
+                    .parse::<u64>()
+                    .map_err(|_error| invalid("milliseconds >= 0"))?;
+                self.tarpit = (millis > 0).then(|| Duration::from_millis(millis));
+            }
+            "LESHY_DECOY_HOSTS" => {
+                self.decoy_hosts = parse_list(value, decoy_host)
+                    .ok_or_else(|| invalid("a comma separated list of host names"))?;
+            }
+            "LESHY_PUBLIC_URL" => {
+                self.public_url =
+                    Some(public_url(value).ok_or_else(|| invalid("http://host[:port]"))?);
+            }
+            "LESHY_PREFIX" => {
+                self.prefix = prefix(value).ok_or_else(|| invalid("an absolute path"))?;
             }
             _ => return Ok(false),
         }
@@ -439,65 +422,48 @@ impl Config {
     }
 
     fn set_routes(&mut self, name: &str, value: &str) -> Result<bool, ConfigError> {
+        let invalid = |expected| ConfigError::Invalid {
+            name: name.to_owned(),
+            expected,
+        };
         match name {
             "LESHY_APP_PATHS" => {
-                self.app_paths =
-                    parse_value(name, value, "comma separated path patterns", route_patterns)?;
+                self.app_paths = route_patterns(value)
+                    .ok_or_else(|| invalid("comma separated path patterns"))?;
             }
             "LESHY_OPENAPI_URL" => {
-                self.openapi_url = Some(parse_value(
-                    name,
-                    value,
-                    "an absolute http:// URL",
-                    openapi_url,
-                )?);
+                self.openapi_url =
+                    Some(openapi_url(value).ok_or_else(|| invalid("an absolute http:// URL"))?);
             }
             "LESHY_OPENAPI_REFRESH_SECS" => {
-                self.openapi_refresh = parse_value(name, value, "seconds > 0", seconds)?;
+                self.openapi_refresh = seconds(value).ok_or_else(|| invalid("seconds > 0"))?;
             }
             _ => return Ok(false),
         }
         Ok(true)
     }
 
-    fn set_writes(&mut self, name: &str, value: &str) -> Result<bool, ConfigError> {
+    fn set_actions(&mut self, name: &str, value: &str) -> Result<bool, ConfigError> {
+        let invalid = |expected| ConfigError::Invalid {
+            name: name.to_owned(),
+            expected,
+        };
         match name {
-            "LESHY_SHADOW_WRITES" => {
-                self.actions.shadow_writes = parse_value(name, value, "true or false", parse_bool)?;
-            }
             "LESHY_PROTECTED_WRITES" => {
-                self.protected_writes = parse_value(name, value, "comma separated paths", paths)?;
+                self.protected_writes = parse_list(value, path)
+                    .ok_or_else(|| invalid("a comma separated list of paths"))?;
             }
             "LESHY_FORM_ROUTES" => {
-                self.form_routes = parse_value(name, value, "comma separated paths", paths)?;
+                self.form_routes = parse_list(value, path)
+                    .ok_or_else(|| invalid("a comma separated list of paths"))?;
             }
             "LESHY_SEQUENCES" => {
-                self.sequences = parse_value(name, value, "first>second:seconds pairs", sequences)?;
+                self.sequences = parse_list(value, sequence)
+                    .ok_or_else(|| invalid("comma separated pairs like /a>/b@60"))?;
             }
-            _ => return Ok(false),
-        }
-        Ok(true)
-    }
-
-    fn set_secrets(&mut self, name: &str, value: &str) -> Result<bool, ConfigError> {
-        match name {
-            "LESHY_SECRET_KEY" => {
-                if value.len() < MIN_KEY_BYTES {
-                    return Err(ConfigError::Invalid {
-                        name: name.to_owned(),
-                        expected: "at least 32 bytes",
-                    });
-                }
-                self.secret_key = Some(SecretKey(value.to_owned()));
-            }
-            "LESHY_ALLOW_TOKEN" => {
-                if value.len() < 16 {
-                    return Err(ConfigError::Invalid {
-                        name: name.to_owned(),
-                        expected: "at least 16 characters",
-                    });
-                }
-                self.allow_token = Some(value.to_owned());
+            "LESHY_SHADOW_UPSTREAM" => {
+                self.shadow_upstream =
+                    Some(upstream(value).ok_or_else(|| invalid("http://host:port"))?);
             }
             _ => return Ok(false),
         }
@@ -505,15 +471,77 @@ impl Config {
     }
 }
 
-fn parse_value<T>(
-    name: &str,
-    value: &str,
-    expected: &'static str,
-    parse: impl FnOnce(&str) -> Option<T>,
-) -> Result<T, ConfigError> {
-    parse(value).ok_or_else(|| ConfigError::Invalid {
-        name: name.to_owned(),
-        expected,
+fn parse_list<T>(value: &str, parse_item: fn(&str) -> Option<T>) -> Option<Vec<T>> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(parse_item)
+        .collect()
+}
+
+fn path(value: &str) -> Option<String> {
+    let ok = value.starts_with('/')
+        && value.len() <= 128
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.' | '~'));
+    ok.then(|| value.to_owned())
+}
+
+fn header_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn decoy_host(value: &str) -> Option<String> {
+    let value = value.to_ascii_lowercase();
+    let ok = !value.is_empty()
+        && value.len() <= 253
+        && !value.starts_with('.')
+        && !value.ends_with('.')
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'));
+    ok.then_some(value)
+}
+
+fn public_url(value: &str) -> Option<String> {
+    let trimmed = value.trim_end_matches('/');
+    let (scheme, rest) = trimmed
+        .strip_prefix("https://")
+        .map(|rest| ("https", rest))
+        .or_else(|| trimmed.strip_prefix("http://").map(|rest| ("http", rest)))?;
+    let ok = !rest.is_empty()
+        && rest.len() <= 253
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'));
+    ok.then(|| format!("{scheme}://{rest}"))
+}
+
+fn sequence(value: &str) -> Option<SequenceRule> {
+    let (pair, window) = match value.rsplit_once('@') {
+        Some((pair, secs)) => {
+            let secs = secs.parse::<u64>().ok().filter(|secs| *secs > 0)?;
+            (pair, Duration::from_secs(secs))
+        }
+        None => match value.rsplit_once(':') {
+            Some((pair, secs)) => {
+                let secs = secs.parse::<u64>().ok().filter(|secs| *secs > 0)?;
+                (pair, Duration::from_secs(secs))
+            }
+            None => (value, Duration::from_secs(60)),
+        },
+    };
+    let (first, second) = pair.split_once('>')?;
+    Some(SequenceRule {
+        first: path(first)?,
+        second: path(second)?,
+        window,
     })
 }
 
@@ -521,45 +549,6 @@ fn seconds(value: &str) -> Option<Duration> {
     positive(value)
         .and_then(|secs| u64::try_from(secs).ok())
         .map(Duration::from_secs)
-}
-fn parse_bool(value: &str) -> Option<bool> {
-    match value {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    }
-}
-
-fn upstream(value: &str) -> Option<String> {
-    let authority = value.strip_prefix("http://")?;
-    let authority = authority.strip_suffix('/').unwrap_or(authority);
-    let (host, port) = authority.rsplit_once(':')?;
-    let plain = !host.is_empty() && !authority.contains(['/', '@', '?', '#', ' ']);
-    (plain && port.parse::<u16>().is_ok()).then(|| authority.to_owned())
-}
-
-fn origin(value: &str) -> Option<String> {
-    let trimmed = value.trim_end_matches('/');
-    let rest = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))?;
-    if rest.is_empty() || rest.contains(['/', '@', '?', '#', ' ']) {
-        return None;
-    }
-    let host = rest.rsplit_once(':').map_or(rest, |(host, port)| {
-        if port.parse::<u16>().is_ok() {
-            host
-        } else {
-            ""
-        }
-    });
-    if host.is_empty() || host.starts_with('.') || host.ends_with('.') {
-        return None;
-    }
-    let valid = host
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '[' | ']' | ':'));
-    valid.then(|| trimmed.to_owned())
 }
 
 fn prefix(value: &str) -> Option<String> {
@@ -575,15 +564,6 @@ fn prefix(value: &str) -> Option<String> {
         .chars()
         .all(|c| !c.is_control() && !c.is_whitespace() && !matches!(c, '?' | '#' | '"'));
     valid.then(|| trimmed.to_owned())
-}
-
-fn cidrs(value: &str) -> Option<Vec<Cidr>> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .map(Cidr::parse)
-        .collect()
 }
 
 fn route_patterns(value: &str) -> Option<Vec<String>> {
@@ -618,87 +598,12 @@ fn openapi_url(value: &str) -> Option<String> {
     .then(|| trimmed.to_owned())
 }
 
-fn paths(value: &str) -> Option<Vec<String>> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .map(|part| {
-            let valid = part.starts_with('/') && !part.chars().any(char::is_whitespace);
-            valid.then(|| part.to_owned())
-        })
-        .collect()
-}
-
-fn hosts(value: &str) -> Option<Vec<String>> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .map(|part| {
-            let host = part.to_ascii_lowercase();
-            let valid = !host.is_empty()
-                && host.len() <= 253
-                && host
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'));
-            valid.then_some(host)
-        })
-        .collect()
-}
-
-fn sequences(value: &str) -> Option<Vec<Sequence>> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .map(|part| {
-            let (pair, window) = part.rsplit_once(':')?;
-            let (first, second) = pair.split_once('>')?;
-            let first = first.trim();
-            let second = second.trim();
-            let window: u64 = window.trim().parse().ok()?;
-            if window == 0
-                || !first.starts_with('/')
-                || !second.starts_with('/')
-                || first.chars().any(char::is_whitespace)
-                || second.chars().any(char::is_whitespace)
-            {
-                return None;
-            }
-            Some(Sequence {
-                first: first.to_owned(),
-                second: second.to_owned(),
-                window: Duration::from_secs(window),
-            })
-        })
-        .collect()
-}
-
-fn is_header_name(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 64
-        && value.chars().all(|c| {
-            c.is_ascii_lowercase()
-                || c.is_ascii_digit()
-                || matches!(
-                    c,
-                    '!' | '#'
-                        | '$'
-                        | '%'
-                        | '&'
-                        | '\''
-                        | '*'
-                        | '+'
-                        | '-'
-                        | '.'
-                        | '^'
-                        | '_'
-                        | '`'
-                        | '|'
-                        | '~'
-                )
-        })
+fn upstream(value: &str) -> Option<String> {
+    let authority = value.strip_prefix("http://")?;
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    let (host, port) = authority.rsplit_once(':')?;
+    let plain = !host.is_empty() && !authority.contains(['/', '@', '?', '#', ' ']);
+    (plain && port.parse::<u16>().is_ok()).then(|| authority.to_owned())
 }
 
 fn positive(value: &str) -> Option<usize> {
@@ -713,12 +618,42 @@ fn millis(value: &str) -> Option<Duration> {
         .map(Duration::from_millis)
 }
 
+pub fn is_private_or_loopback(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+        IpAddr::V6(ip) => {
+            ip.is_loopback()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_private() || v4.is_loopback())
+        }
+    }
+}
+
+pub fn is_loopback_or_private(addr: SocketAddr) -> bool {
+    is_private_or_loopback(addr.ip())
+}
+
+pub fn parse_ip(value: &str) -> Option<IpAddr> {
+    value.trim().parse().ok()
+}
+
+pub fn unspecified_v4() -> Ipv4Addr {
+    Ipv4Addr::UNSPECIFIED
+}
+
+pub fn unspecified_v6() -> Ipv6Addr {
+    Ipv6Addr::UNSPECIFIED
+}
+
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::net::IpAddr;
     use std::time::Duration;
 
-    use super::{Aggressiveness, Cidr, Config, ConfigError, Mode};
+    use super::{Aggressiveness, Cidr, Config, ConfigError, Mode, is_private_or_loopback};
 
     fn load(extra: &[(&str, &str)]) -> Result<Config, ConfigError> {
         let base = [("LESHY_UPSTREAM", "http://app:3000")];
@@ -736,12 +671,85 @@ mod tests {
         assert_eq!(config.mode, Mode::Decoy);
         assert_eq!(config.aggressiveness, Aggressiveness::Safe);
         assert_eq!(config.request_timeout, Duration::from_secs(30));
-        assert_eq!(config.wave_threshold, 15);
-        assert_eq!(config.wave_window, Duration::from_secs(60));
+        assert_eq!(config.dashboard_retention, Duration::from_hours(168));
+        assert_eq!(config.dashboard_capacity, 1000);
         assert_eq!(config.prefix, "/_internal");
-        assert!(config.switches.disruption);
-        assert!(!config.actions.isolate);
-        assert!(config.tarpit.is_none());
+        assert_eq!(config.openapi_refresh, Duration::from_secs(60));
+        assert_eq!(config.tarpit, Some(Duration::from_millis(2000)));
+    }
+
+    #[test]
+    fn route_ownership_settings_parse() {
+        let config = load(&[
+            ("LESHY_APP_PATHS", "/api/users/{id}, /static/*"),
+            ("LESHY_OPENAPI_URL", "http://127.0.0.1:9001/openapi.json"),
+            ("LESHY_OPENAPI_REFRESH_SECS", "30"),
+        ])
+        .unwrap();
+        assert_eq!(config.app_paths, vec!["/api/users/{id}", "/static/*"]);
+        assert_eq!(
+            config.openapi_url.as_deref(),
+            Some("http://127.0.0.1:9001/openapi.json")
+        );
+        assert_eq!(config.openapi_refresh, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn aggressiveness_parses_all_levels_and_rejects_unknown() {
+        assert_eq!(
+            load(&[("LESHY_AGGRESSIVENESS", "balanced")])
+                .unwrap()
+                .aggressiveness,
+            Aggressiveness::Balanced
+        );
+        assert_eq!(
+            load(&[("LESHY_AGGRESSIVENESS", "aggressive")])
+                .unwrap()
+                .aggressiveness,
+            Aggressiveness::Aggressive
+        );
+        assert_eq!(
+            load(&[("LESHY_AGGRESSIVENESS", "safe")])
+                .unwrap()
+                .aggressiveness,
+            Aggressiveness::Safe
+        );
+        assert!(matches!(
+            load(&[("LESHY_AGGRESSIVENESS", "loud")]),
+            Err(ConfigError::Invalid { name, .. }) if name == "LESHY_AGGRESSIVENESS"
+        ));
+    }
+
+    #[test]
+    fn invalid_route_and_prefix_values_are_rejected() {
+        for (name, value) in [
+            ("LESHY_APP_PATHS", "relative"),
+            ("LESHY_APP_PATHS", "/api/{id"),
+            ("LESHY_OPENAPI_URL", "https://docs.internal/openapi.json"),
+            (
+                "LESHY_OPENAPI_URL",
+                "http://user@docs.internal/openapi.json",
+            ),
+            (
+                "LESHY_OPENAPI_URL",
+                "http://docs.internal/openapi.json?token=1",
+            ),
+            ("LESHY_OPENAPI_REFRESH_SECS", "0"),
+            ("LESHY_PREFIX", "/"),
+            ("LESHY_ALLOW_TOKEN", "short"),
+        ] {
+            assert!(
+                matches!(load(&[(name, value)]), Err(ConfigError::Invalid { .. })),
+                "{name}={value}"
+            );
+        }
+    }
+
+    #[test]
+    fn cidr_contains_mapped_v4_and_parses_strictly() {
+        let v4 = Cidr::parse("10.0.0.0/8").unwrap();
+        assert!(v4.contains("::ffff:10.0.0.1".parse().unwrap()));
+        assert!(Cidr::parse("10.0.0.0/33").is_none());
     }
 
     #[test]
@@ -784,155 +792,69 @@ mod tests {
     }
 
     #[test]
-    fn detection_and_trust_settings_parse() {
-        let config = load(&[
-            ("LESHY_WAVE_THRESHOLD", "30"),
-            ("LESHY_WAVE_WINDOW_SECS", "120"),
-            ("LESHY_ALLOW_CIDRS", "10.0.0.0/8, ::1/128"),
-            ("LESHY_ALLOW_PATHS", "/health, /status"),
-            ("LESHY_ALLOW_TOKEN", "0123456789abcdef"),
-            ("LESHY_BLOCK_CIDRS", "192.0.2.0/24"),
-            ("LESHY_JA4_HEADER", "X-JA4-Fingerprint"),
-        ])
-        .unwrap();
-        assert_eq!(config.wave_threshold, 30);
-        assert_eq!(config.wave_window, Duration::from_secs(120));
-        assert_eq!(config.allow_cidrs.len(), 2);
-        assert_eq!(config.allow_paths, vec!["/health", "/status"]);
-        assert_eq!(config.allow_token.as_deref(), Some("0123456789abcdef"));
-        assert_eq!(config.block_cidrs.len(), 1);
-        assert_eq!(config.ja4_header.as_deref(), Some("x-ja4-fingerprint"));
+    fn cidrs_match_their_prefix() {
+        let cidr = Cidr::parse("10.0.0.0/8").unwrap();
+        assert!(cidr.contains("10.1.2.3".parse::<IpAddr>().unwrap()));
+        assert!(!cidr.contains("11.0.0.1".parse::<IpAddr>().unwrap()));
+        let zero = Cidr::parse("0.0.0.0/0").unwrap();
+        assert!(zero.contains("192.0.2.1".parse::<IpAddr>().unwrap()));
     }
 
     #[test]
-    fn deception_settings_parse() {
-        let config = load(&[
-            ("LESHY_TARPIT_MS", "500"),
-            ("LESHY_INJECT_LINKS", "true"),
-            ("LESHY_DECOY_HOSTS", "staging.internal,qa.internal"),
-            ("LESHY_DISRUPTION", "false"),
-            ("LESHY_ISOLATE", "true"),
-            ("LESHY_PUBLIC_URL", "https://decoy.example.net/"),
-            ("LESHY_PREFIX", "/reserved/"),
-        ])
-        .unwrap();
-        assert_eq!(config.tarpit, Some(Duration::from_millis(500)));
-        assert!(config.switches.inject_links);
-        assert_eq!(config.decoy_hosts, vec!["staging.internal", "qa.internal"]);
-        assert!(!config.switches.disruption);
-        assert!(config.actions.isolate);
-        assert_eq!(
-            config.public_url.as_deref(),
-            Some("https://decoy.example.net")
-        );
-        assert_eq!(config.prefix, "/reserved");
+    fn private_and_loopback_are_detected() {
+        assert!(is_private_or_loopback("127.0.0.1".parse().unwrap()));
+        assert!(is_private_or_loopback("10.0.0.5".parse().unwrap()));
+        assert!(is_private_or_loopback("::1".parse().unwrap()));
+        assert!(is_private_or_loopback("fd00::1".parse().unwrap()));
+        assert!(!is_private_or_loopback("203.0.113.7".parse().unwrap()));
     }
 
     #[test]
-    fn route_ownership_settings_parse() {
-        let config = load(&[
-            ("LESHY_APP_PATHS", "/api/users/{id}, /static/*"),
-            ("LESHY_OPENAPI_URL", "http://127.0.0.1:9001/openapi.json"),
-            ("LESHY_OPENAPI_REFRESH_SECS", "30"),
-        ])
-        .unwrap();
-        assert_eq!(config.app_paths, vec!["/api/users/{id}", "/static/*"]);
-        assert_eq!(
-            config.openapi_url.as_deref(),
-            Some("http://127.0.0.1:9001/openapi.json")
-        );
-        assert_eq!(config.openapi_refresh, Duration::from_secs(30));
-    }
-
-    #[test]
-    fn write_and_routing_settings_parse() {
-        let config = load(&[
-            ("LESHY_SHADOW_WRITES", "true"),
-            ("LESHY_PROTECTED_WRITES", "/account/email, /account/payout"),
-            ("LESHY_FORM_ROUTES", "/account/edit"),
-            ("LESHY_SEQUENCES", "/account/email>/account/payout:300"),
-            ("LESHY_SHADOW_UPSTREAM", "http://shadow:9000"),
-        ])
-        .unwrap();
-        assert!(config.actions.shadow_writes);
-        assert_eq!(config.protected_writes.len(), 2);
-        assert_eq!(config.form_routes, vec!["/account/edit"]);
-        assert_eq!(config.sequences.len(), 1);
-        assert_eq!(config.sequences[0].first, "/account/email");
-        assert_eq!(config.sequences[0].window, Duration::from_secs(300));
-        assert_eq!(config.shadow_upstream.as_deref(), Some("shadow:9000"));
-    }
-
-    #[test]
-    fn cidr_contains_matches_network_and_prefix() {
-        let v4 = Cidr::parse("10.0.0.0/8").unwrap();
-        assert!(v4.contains(IpAddr::V4(Ipv4Addr::new(10, 9, 8, 7))));
-        assert!(!v4.contains(IpAddr::V4(Ipv4Addr::new(11, 0, 0, 1))));
-        let partial = Cidr::parse("192.168.1.0/25").unwrap();
-        assert!(partial.contains(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 127))));
-        assert!(!partial.contains(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 128))));
-        let v6 = Cidr::parse("2001:db8::/32").unwrap();
-        assert!(v6.contains(IpAddr::V6("2001:db8:1::1".parse::<Ipv6Addr>().unwrap())));
-        assert!(!v6.contains(IpAddr::V6("2001:db9::1".parse::<Ipv6Addr>().unwrap())));
-        assert!(v4.contains(IpAddr::V6("::ffff:10.0.0.1".parse::<Ipv6Addr>().unwrap())));
-        assert!(Cidr::parse("10.0.0.0/33").is_none());
-    }
-
-    #[test]
-    fn invalid_values_are_rejected() {
-        for (name, value) in [
-            ("LESHY_MAX_HEADER_BYTES", "100"),
-            ("LESHY_WAVE_THRESHOLD", "0"),
-            ("LESHY_ALLOW_CIDRS", "not-a-cidr"),
-            ("LESHY_ALLOW_PATHS", "relative"),
-            ("LESHY_ALLOW_TOKEN", "short"),
-            ("LESHY_JA4_HEADER", "bad header"),
-            ("LESHY_PUBLIC_URL", "ftp://app"),
-            ("LESHY_PREFIX", "/"),
-            ("LESHY_SHADOW_UPSTREAM", "https://shadow:1"),
-            ("LESHY_SEQUENCES", "/a>/b:0"),
-            ("LESHY_APP_PATHS", "relative"),
-            ("LESHY_APP_PATHS", "/api/{id"),
-            ("LESHY_OPENAPI_URL", "https://docs.internal/openapi.json"),
-            (
-                "LESHY_OPENAPI_URL",
-                "http://user@docs.internal/openapi.json",
-            ),
-            (
-                "LESHY_OPENAPI_URL",
-                "http://docs.internal/openapi.json?token=1",
-            ),
-            ("LESHY_OPENAPI_REFRESH_SECS", "0"),
+    fn behaviour_switches_are_gone() {
+        for name in [
+            "LESHY_DISABLED_TRAPS",
+            "LESHY_DECOY_WHEN",
+            "LESHY_BREADCRUMBS",
+            "LESHY_INJECT_LINKS",
+            "LESHY_DISRUPTION",
+            "LESHY_ISOLATE",
+            "LESHY_SHADOW_WRITES",
         ] {
-            assert!(
-                matches!(load(&[(name, value)]), Err(ConfigError::Invalid { .. })),
-                "{name}={value}"
+            assert_eq!(
+                load(&[(name, "true")]),
+                Err(ConfigError::Unknown(name.to_owned())),
+                "{name}"
             );
         }
     }
+
     #[test]
-    fn aggressiveness_parses_all_levels_and_rejects_unknown() {
-        assert_eq!(
-            load(&[("LESHY_AGGRESSIVENESS", "balanced")])
-                .unwrap()
-                .aggressiveness,
-            Aggressiveness::Balanced
-        );
-        assert_eq!(
-            load(&[("LESHY_AGGRESSIVENESS", "aggressive")])
-                .unwrap()
-                .aggressiveness,
-            Aggressiveness::Aggressive
-        );
-        assert_eq!(
-            load(&[("LESHY_AGGRESSIVENESS", "safe")])
-                .unwrap()
-                .aggressiveness,
-            Aggressiveness::Safe
-        );
-        assert!(matches!(
-            load(&[("LESHY_AGGRESSIVENESS", "loud")]),
-            Err(ConfigError::Invalid { name, .. }) if name == "LESHY_AGGRESSIVENESS"
-        ));
+    fn sequences_and_lists_parse() {
+        let config = load(&[
+            ("LESHY_SEQUENCES", "/email>/payout@30,/a>/b"),
+            ("LESHY_ALLOW_CIDRS", "10.0.0.0/8,192.168.1.0/24"),
+            ("LESHY_DECOY_HOSTS", "staging.internal,admin.internal"),
+            ("LESHY_TARPIT_MS", "500"),
+        ])
+        .unwrap();
+        assert_eq!(config.sequences.len(), 2);
+        assert_eq!(config.sequences[0].window, Duration::from_secs(30));
+        assert_eq!(config.sequences[1].window, Duration::from_secs(60));
+        assert_eq!(config.allow_cidrs.len(), 2);
+        assert_eq!(config.decoy_hosts.len(), 2);
+        assert_eq!(config.tarpit, Some(Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn timeouts_and_limits_stay_configurable() {
+        let config = load(&[
+            ("LESHY_REQUEST_TIMEOUT_MS", "1500"),
+            ("LESHY_MAX_CONNECTIONS", "32"),
+            ("LESHY_WAVE_THRESHOLD", "5"),
+        ])
+        .unwrap();
+        assert_eq!(config.request_timeout, Duration::from_millis(1500));
+        assert_eq!(config.max_connections, 32);
+        assert_eq!(config.wave_threshold, 5);
     }
 }

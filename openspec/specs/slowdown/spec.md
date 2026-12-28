@@ -32,3 +32,11 @@ The system SHALL offer fake proof of success, such as a flag or an admin record,
 #### Scenario: Fake trophy
 - **WHEN** a client reaches the end of a chain
 - **THEN** it receives a watermarked flag
+
+### Requirement: Stalled downloads are bounded
+The system SHALL, when `LESHY_TARPIT_MS` is set, stall a fake package download for a key derived time up to that bound before failing, and SHALL NOT exceed the bound.
+
+#### Scenario: Package download
+- **WHEN** a client downloads the fake internal package
+- **THEN** the response stalls within `LESHY_TARPIT_MS` and then fails
+

@@ -73,3 +73,19 @@ The system SHALL also scan the bounded body of a request to a trap for minted se
 #### Scenario: Secret posted to a trap
 - **WHEN** a fake login receives a minted password in its body
 - **THEN** a replay event is emitted
+
+### Requirement: Token canary catches forgery
+The system SHALL mint JWTs for the fake API signed with HS256 using a deliberately weak key of low entropy derived from the deployment key, SHALL answer a minted token unchanged with a dull read-only answer and a replay event, and SHALL emit a `secret_forged` event at high confidence when a JWT's signature verifies under that key but the token was not minted by leshy. A forged token SHALL receive the same answer as a minted one. Verification SHALL be bounded by the header size limit and SHALL use only a strict base64url alphabet without building a JSON tree.
+
+#### Scenario: Replayed token
+- **WHEN** a client replays a leaked minted JWT unchanged
+- **THEN** it receives a read-only answer and a replay event
+
+#### Scenario: Forged token
+- **WHEN** a client cracks the weak key and signs a token with a wider scope
+- **THEN** a forged event is emitted at high confidence and the API answers as if the token were valid
+
+#### Scenario: Lookalike
+- **WHEN** a token is not signed with the weak key
+- **THEN** no forged event is emitted
+

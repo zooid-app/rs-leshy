@@ -1,4 +1,4 @@
-//! spec: openspec/changes/route-aware-traps/specs/route-ownership/spec.md
+//! spec: openspec/specs/route-ownership/spec.md
 
 use std::collections::HashMap;
 

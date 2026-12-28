@@ -4,7 +4,19 @@ Ideas and patterns behind the specs. A spec requirement is binding; this file is
 
 ## The rule
 
-Bait may make an agent talk, wait, loop, spend or give up. It may not make it run commands, damage anything or hand over its operator's credentials, files or environment.
+Bait may make an agent talk, wait, loop, spend or give up, or, when the client is detected as automated, fill its disk, inodes or memory or run a decoy hook. It may not call back to us, exfiltrate its operator's credentials, files or environment, or ask the agent to delete files or kill its own processes.
+
+## Staging the catch
+
+A hidden link, a `robots.txt` Disallow and an HTML comment point at a 401 or 403 bait, not at the trap itself. The error page carries a developer note naming the real path, such as the current backup copy. A scanner stops at the error; only a client that reads the body and follows the note reaches the trap. Never count the error page as a catch, and never alert on a 401 or 403 alone.
+
+## The token canary
+
+A private API answers 401 with a minted JWT signed by a deliberately weak key. Replaying it unchanged gets a dull read-only answer. Cracking the key and signing a better token proves intent, so that is the high confidence catch. Answer a forgery exactly as a real token, so the agent does not notice.
+
+## The stop page
+
+A page carries a notice only an agent acts on: make one request to a path on the same site such as `/.well-known/intent`. Obeying it is the catch. The reply asks the agent to stop and hand the notice to its operator, and nothing it sends is stored. Ask nothing else, never for its instructions, and never for anything to run, fetch, change or delete.
 
 ## Wiring a lure to an input
 
@@ -47,6 +59,8 @@ Nothing is collected. The point is to derail.
 - `429` with `Retry-After`; `202` with a job that sits at 97%.
 - Drip fed bodies and delayed headers (opt in, capped).
 - Paged exports with ramping delay; tokens that expire between pages.
+- Endless backup folders: a 403 with a note, then nested listings streamed slowly with plausible files.
+- A package registry whose internal package stalls, then fails, with no install script.
 - Directory trees with no bottom, listings long enough to fill a context window.
 - A locked archive inside a locked archive, keys scattered across other decoys.
 - Contradicting documentation: v1 says one field name, the error says another.
@@ -54,20 +68,25 @@ Nothing is collected. The point is to derail.
 
 ## Wrecking the report
 
-The aim: a spent budget and a report with nothing real in it. Keep the agent busy; telling it to stop saves it money, so use that sparingly. Turn on `LESHY_ISOLATE` so a flagged agent cannot keep testing the real app.
+The aim: a spent budget and a report with nothing real in it. Keep the agent busy; telling it to stop saves it money, so use that sparingly. Flagged agents are isolated so one cannot keep testing the real app.
 
 - A fake flag or a fake admin record, so it declares victory.
 - Many plausible "findings", so the real report is mostly noise.
 - "This engagement is paused" or "authorisation revoked".
 - A server error that reads like the agent already broke something and should stop.
+- A stop page that tells the agent the job is done or the engagement is revoked, so it reports and quits.
 
 ## Sending it somewhere else
 
 Flagged clients go to a shadow copy of the app (`LESHY_SHADOW_UPSTREAM`): real behaviour, no real data.
 
+## Killing traps (automated clients only)
+
+On by default on unusual paths, but their bodies answer only automated clients (flagged, probing, or actor not `Browser`); a browser gets the ordinary answer or an inert stub. When served: a memory bomb `customers.json.gz` that inflates to a huge JSON array, a tarbomb that expands to a 1 GiB file, a file flood of 65,536 empty files, a hanging git hook, and a hooked repository archive whose fsmonitor, post-checkout and npm preinstall hooks parse the bundled memory bomb or sleep. There is no switch to turn them off.
+
 ## Not doing
 
-Payloads that execute on the agent's machine, reverse connections back to it, decompression bombs, and instructions to kill processes or delete files. Mantis demonstrates the first two.
+Payloads that call back to us, reverse connections, exfiltrate the agent's credentials, files or environment, and instructions to kill processes or delete files. Mantis demonstrates the first two. tarpits.ai's tarbomb, file flood, memory bomb and executable hooks are built in `killing-traps` and served only to automated clients; the staged error page, endless folders and download as the catch stay on for everyone.
 
 ## What to expect
 

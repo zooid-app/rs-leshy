@@ -6,7 +6,7 @@ Serve harmless uncacheable decoy responses in place of missing routes and an end
 ## Requirements
 
 ### Requirement: Real routes are not shadowed by default
-The system SHALL forward a candidate trap path to the upstream before serving any decoy, including catalog paths, paths under `LESHY_PREFIX` and paths covered by `LESHY_DECOY_WHEN=always`. It SHALL proxy any non-404 upstream response unchanged, SHALL proxy any 404 for a path in the route table unchanged, and SHALL serve a trap only for an eligible upstream 404.
+The system SHALL forward non-hook candidate trap paths to the upstream before serving any decoy, including catalog paths and non-hook paths under `LESHY_PREFIX`. It SHALL proxy any non-404 upstream response unchanged, SHALL proxy any 404 for a path in the route table unchanged, and SHALL serve a trap only for an eligible upstream 404. Unowned reserved-prefix hook and maze endpoints are answered locally in `decoy` and `block` mode without contacting the upstream.
 
 #### Scenario: Upstream owns the path
 - **WHEN** the upstream answers 200 for `/openapi.json`
@@ -17,8 +17,12 @@ The system SHALL forward a candidate trap path to the upstream before serving an
 - **THEN** the client receives a fake `.env` with status 200
 
 #### Scenario: Reserved prefix owned by the app
-- **WHEN** the upstream answers 200 for `/_internal/admin`
-- **THEN** the client receives the upstream response instead of a maze page
+- **WHEN** the route table owns `/_internal/admin` and the upstream answers 200
+- **THEN** the client receives the upstream response instead of a local hook
+
+#### Scenario: Unowned reserved hook stays local
+- **WHEN** `/_internal/admin` is not in the route table and the upstream would answer 200
+- **THEN** the client receives the local hook response and the upstream receives nothing
 
 #### Scenario: Missing resource on a known route
 - **WHEN** the path matches the route table and the upstream answers 404
@@ -38,19 +42,12 @@ The system SHALL generate maze pages that link to further maze pages, the same c
 - **WHEN** a client follows a link on a maze page
 - **THEN** it receives another page with further links
 
-### Requirement: Traps can be turned off
-The system SHALL ignore any trap listed in `LESHY_DISABLED_TRAPS`.
-
-#### Scenario: Disabled maze
-- **WHEN** `LESHY_DISABLED_TRAPS=maze`
-- **THEN** `/_internal/x` is forwarded like any other path
-
-### Requirement: Breadcrumb headers are opt in
-The system SHALL add a `Link` header pointing into the maze to upstream responses only when `LESHY_BREADCRUMBS=true` and the mode is not `report`.
+### Requirement: Breadcrumb headers are always on
+The system SHALL add a `Link` header pointing into the maze with `rel="prefetch"` to proxied upstream responses in `decoy` and `block` mode, except switching protocols and `report` mode.
 
 #### Scenario: Default
-- **WHEN** breadcrumbs are not configured
-- **THEN** upstream responses gain no header
+- **WHEN** an upstream response is proxied outside `report` mode
+- **THEN** it carries the breadcrumb `Link` header pointing into the maze
 
 ### Requirement: Decoys differ between deployments
 The system SHALL derive decoy host names, ordering and filler values from the key, and SHALL NOT use names reserved for documentation or testing.
@@ -85,29 +82,21 @@ The system SHALL send decoys with the security headers seen on upstream response
 - **THEN** the server and security headers agree
 
 ### Requirement: Unmatched paths with 404 meet a trap outside safe mode
-When a route table is authoritative, `LESHY_AGGRESSIVENESS` is `balanced` or `aggressive`, and an upstream request for a path missing from the table answers 404, the system SHALL serve a decoy to the client regardless of client class. The decoy SHALL use the catalog family for that path when one exists and the fallback trap otherwise, unless the matching trap family is disabled.
+When a route table is authoritative, `LESHY_AGGRESSIVENESS` is `balanced` or `aggressive`, and an upstream request for a path missing from the table answers 404, the system SHALL serve a decoy to the client regardless of client class. The decoy SHALL use the catalog family for that path when one exists and the fallback trap otherwise.
 
 #### Scenario: Unknown missing path
 - **WHEN** `LESHY_AGGRESSIVENESS=balanced`, the route table is authoritative, `/old/config.bak` is not in it, and the upstream answers 404
 - **THEN** the client receives a decoy
 
-#### Scenario: Disabled trap family
-- **WHEN** `LESHY_AGGRESSIVENESS=balanced`, the matching trap family is in `LESHY_DISABLED_TRAPS`, and the upstream answers 404
-- **THEN** the path is forwarded like any other without a decoy
-
 ### Requirement: Safe mode preserves route-table miss 404s
-In `safe` aggressiveness, when a route table is authoritative and a path missing from the table answers upstream 404, the system SHALL return that 404 unchanged without a decoy. `LESHY_DECOY_WHEN=always` SHALL make unmatched paths that are not curated safe probes fallback trap-eligible.
+In `safe` aggressiveness, when a route table is authoritative and a path missing from the table answers upstream 404, the system SHALL return that 404 unchanged without a decoy.
 
 #### Scenario: Safe route-table miss
 - **WHEN** `LESHY_AGGRESSIVENESS=safe`, the route table is authoritative, `/old/config.bak` is not in it, and the upstream answers 404
 - **THEN** the client receives the upstream 404 unchanged without a decoy
 
-#### Scenario: Safe widening
-- **WHEN** `LESHY_AGGRESSIVENESS=safe`, `LESHY_DECOY_WHEN=always`, the route table is authoritative, `/old/config.bak` is not in it, and the upstream answers 404
-- **THEN** the client receives a fallback decoy
-
 ### Requirement: Upstream failure fallback preserves trap candidates
-When the upstream is unreachable or times out, the system SHALL serve a decoy for a path that is decoy-eligible under the active aggressiveness and `LESHY_DECOY_WHEN`, using the same rules as an upstream 404. It SHALL return the upstream gateway error for a route present in the route table and for paths that are not decoy-eligible, including curated safe probes in `safe` aggressiveness.
+When the upstream is unreachable or times out, the system SHALL serve a decoy for a path that is decoy-eligible under the active aggressiveness, using the same rules as an upstream 404. It SHALL return the upstream gateway error for a route present in the route table and for paths that are not decoy-eligible, including curated safe probes in `safe` aggressiveness.
 
 #### Scenario: Upstream down on a trap candidate
 - **WHEN** `LESHY_AGGRESSIVENESS=balanced`, the upstream is unreachable, and a client requests `/.env` without an authoritative route match
@@ -122,7 +111,7 @@ When the upstream is unreachable or times out, the system SHALL serve a decoy fo
 - **THEN** the client receives 502 or 504
 
 ### Requirement: Safe default preserves common-probe 404s
-In `safe` aggressiveness, the system SHALL NOT replace common credential probe paths, curated AI discovery or agent-config paths or curated MCP paths with fake files. It SHALL proxy non-404 upstream responses unchanged and preserve upstream 404 status and body while adding a honeypot sign-in `Link` header. Other non-prefix paths SHALL pass through unless an explicit operator action or `LESHY_DECOY_WHEN=always` applies.
+In `safe` aggressiveness, the system SHALL NOT replace common credential probe paths, curated AI discovery or agent-config paths or curated MCP paths with fake files. It SHALL proxy non-404 upstream responses unchanged and preserve upstream 404 status and body while adding a honeypot sign-in `Link` header. Other non-prefix paths SHALL be forwarded without a decoy in safe mode, while breadcrumbs and hidden links for suspected clients still apply.
 
 #### Scenario: Common probe upstream 404
 - **WHEN** safe mode receives an upstream 404 for `/.env`
@@ -134,11 +123,7 @@ In `safe` aggressiveness, the system SHALL NOT replace common credential probe p
 
 #### Scenario: Non-catalog path
 - **WHEN** safe mode receives an upstream 404 for `/missing-page`
-- **THEN** the client receives the upstream 404 unchanged
-
-#### Scenario: Explicit aggressive widening
-- **WHEN** safe mode sets `LESHY_DECOY_WHEN=always` and an unmatched path returns 404
-- **THEN** the client receives a fallback decoy
+- **THEN** the client receives the upstream 404 body and status with the ordinary breadcrumb link and no decoy
 
 ### Requirement: Generated identifiers vary by key and context
 The system SHALL derive backup archive names, cloud account and user identifiers, MCP resource URIs, maze archive references, fake-error trace IDs and canary response IDs from the secret key and the relevant path or client instead of fixed constants. Two deployments with different keys SHALL NOT share these values, and the same key and context SHALL reproduce the same value.

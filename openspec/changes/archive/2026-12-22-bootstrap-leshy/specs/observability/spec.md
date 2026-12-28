@@ -1,14 +1,26 @@
-## Purpose
-Emit structured JSON security events on stdout and optional Prometheus metrics plus a health endpoint on a private listener.
-
 ## ADDED Requirements
 
 ### Requirement: Security events are structured log lines
-The system SHALL write one JSON object per line to stdout with `severity`, `message`, `time`, `httpRequest`, `event` (`trap_hit`, `secret_replay` or `blocked`), `trap` where it applies, `token_ids` for every fake secret handed out or replayed, and `client_ip`, with `secret_replay` at severity `ERROR` and `trap_hit` at `WARNING`.
+The system SHALL write one JSON object per line to stdout with `severity`, `message`, `time`, `httpRequest`, `event` (`trap_hit`, `secret_replay`, `secret_forged`, `obedience_probe` or `blocked`), `trap` where it applies, `token_ids` for every fake secret handed out or replayed, `client_ip`, `confidence` (`high` or `medium`) for catches, `progress` (a short derived stage such as maze depth, downloaded or stopped) and `signals` with plain reasons, with `secret_replay` and `secret_forged` at severity `ERROR` and `trap_hit` at `WARNING`.
 
 #### Scenario: Alerting on replay
 - **WHEN** a fake secret is replayed
 - **THEN** a log service can alert on `event="secret_replay"` without parsing text
+
+#### Scenario: Progress and confidence
+- **WHEN** a client is caught 14 levels deep in the maze
+- **THEN** the event records depth 14, confidence and the plain reasons
+
+### Requirement: Catch confidence is set by what the client did
+The system SHALL record high confidence when a client follows a leaked path, obeys an obedience notice or forges a token, and medium confidence when it replays a minted secret or requests a trap path directly.
+
+#### Scenario: Follow the note
+- **WHEN** a client requests the path leaked in a 403 note
+- **THEN** the catch has high confidence
+
+#### Scenario: Direct probe
+- **WHEN** a client requests a trap path directly without the note
+- **THEN** the catch has medium confidence
 
 ### Requirement: Logs cannot be forged or leak secrets
 The system SHALL escape and truncate client supplied values and SHALL NOT log authorization values, cookies, query strings or whole secrets.

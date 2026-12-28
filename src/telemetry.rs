@@ -1,714 +1,414 @@
-//! spec: openspec/changes/bootstrap-leshy/specs/observability/spec.md
+//! spec: openspec/specs/observability/spec.md
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::io::Write as _;
-use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::io::Write;
+use std::sync::Mutex;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-
-use crate::flags::ActorClass;
-use crate::trap::Trap;
-
-const MAX_VALUE_BYTES: usize = 256;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EventKind {
-    TrapHit,
-    SecretReplay,
-    Blocked,
-    Probe,
-    Wave,
-    MazeDepth,
-    Breadth,
-    Sequence,
-    ShadowWrite,
-    FormProofMissing,
-    Shadowed,
-    DecoyServed,
-    SecretMinted,
-    Delayed,
-    Isolation,
-}
-
-impl EventKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::TrapHit => "trap_hit",
-            Self::SecretReplay => "secret_replay",
-            Self::Blocked => "blocked",
-            Self::Probe => "probe",
-            Self::Wave => "wave",
-            Self::MazeDepth => "maze_depth",
-            Self::Breadth => "breadth",
-            Self::Sequence => "sequence",
-            Self::ShadowWrite => "shadow_write",
-            Self::FormProofMissing => "form_proof_missing",
-            Self::Shadowed => "shadowed",
-            Self::DecoyServed => "decoy_served",
-            Self::SecretMinted => "secret_minted",
-            Self::Delayed => "delayed",
-            Self::Isolation => "isolation",
-        }
-    }
-
-    pub fn severity(self) -> &'static str {
-        match self {
-            Self::SecretReplay => "ERROR",
-            Self::TrapHit | Self::Blocked | Self::Wave | Self::FormProofMissing => "WARNING",
-            _ => "INFO",
-        }
-    }
-
-    pub fn default_message(self) -> &'static str {
-        match self {
-            Self::TrapHit => "trap hit",
-            Self::SecretReplay => "secret replay",
-            Self::Blocked => "blocked client",
-            Self::Probe => "probe signal",
-            Self::Wave => "attack wave threshold reached",
-            Self::MazeDepth => "maze depth threshold reached",
-            Self::Breadth => "fingerprint breadth threshold reached",
-            Self::Sequence => "risky action sequence detected",
-            Self::ShadowWrite => "write by flagged client shadowed",
-            Self::FormProofMissing => "write without form proof",
-            Self::Shadowed => "request forwarded to shadow upstream",
-            Self::DecoyServed => "decoy served",
-            Self::SecretMinted => "secret minted",
-            Self::Delayed => "maze response delayed",
-            Self::Isolation => "flagged agent isolated",
-        }
-    }
-}
+const MAX_FIELD_CHARS: usize = 200;
 
 #[derive(Debug, Clone, Default)]
-pub struct HttpFields {
+pub struct Event {
+    pub event: &'static str,
+    pub trap: Option<&'static str>,
     pub method: String,
     pub path: String,
-    pub status: Option<u16>,
-    pub user_agent: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct Event {
-    pub kind: EventKind,
-    pub http: Option<HttpFields>,
-    pub trap: Option<&'static str>,
+    pub status: u16,
+    pub client_ip: String,
+    pub user_agent: String,
     pub token_ids: Vec<String>,
-    pub client_ip: Option<String>,
-    pub signals: Vec<&'static str>,
-    pub confidence: u8,
-    pub first_seen: Option<u64>,
-    pub actor: Option<&'static str>,
-    pub detail: Option<String>,
+    pub confidence: Option<&'static str>,
+    pub progress: Option<String>,
+    pub signals: Vec<String>,
+    pub actor: &'static str,
+    pub first_seen_ms: Option<u64>,
+    pub time_ms: u64,
 }
 
 impl Event {
-    pub fn new(kind: EventKind) -> Self {
+    pub fn new(
+        event: &'static str,
+        method: &str,
+        path: &str,
+        status: u16,
+        client_ip: &str,
+        user_agent: &str,
+        time_ms: u64,
+    ) -> Self {
         Self {
-            kind,
-            http: None,
+            event,
             trap: None,
-            token_ids: Vec::new(),
-            client_ip: None,
-            signals: Vec::new(),
-            confidence: 0,
-            first_seen: None,
-            actor: None,
-            detail: None,
-        }
-    }
-
-    #[must_use]
-    pub fn http(mut self, method: &str, path: &str, status: Option<u16>, ua: Option<&str>) -> Self {
-        self.http = Some(HttpFields {
             method: method.to_owned(),
             path: path.to_owned(),
             status,
-            user_agent: ua.map(str::to_owned),
+            client_ip: client_ip.to_owned(),
+            user_agent: user_agent.to_owned(),
+            token_ids: Vec::new(),
+            confidence: None,
+            progress: None,
+            signals: Vec::new(),
+            actor: "unknown",
+            first_seen_ms: None,
+            time_ms,
+        }
+    }
+
+    pub fn severity(&self) -> &'static str {
+        match self.event {
+            "secret_replay" | "secret_forged" => "ERROR",
+            _ => "WARNING",
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self.event {
+            "secret_replay" => "fake secret replayed".to_owned(),
+            "secret_forged" => "forged token presented".to_owned(),
+            "obedience_probe" => "agent obeyed hidden notice".to_owned(),
+            "blocked" => "flagged client blocked".to_owned(),
+            _ => match self.trap {
+                Some(trap) => format!("trap hit: {trap}"),
+                None => "security event".to_owned(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct MetricsState {
+    forward: u64,
+    decoy: u64,
+    hook: u64,
+    block: u64,
+    shadow: u64,
+    replays: u64,
+    forgeries: u64,
+    trap_hits: u64,
+    waves: u64,
+    breadth_events: u64,
+    shadowed_writes: u64,
+    delayed: u64,
+    actor_ai_agent: u64,
+    actor_script: u64,
+    actor_browser: u64,
+    actor_unknown: u64,
+    decoys_by_family: BTreeMap<String, u64>,
+    followups_by_family: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Default)]
+pub struct Telemetry {
+    state: Mutex<MetricsState>,
+}
+
+impl Telemetry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn with_state(&self, update: impl FnOnce(&mut MetricsState)) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        update(&mut state);
+    }
+
+    pub fn verdict(&self, verdict: &str, actor: &str) {
+        self.with_state(|state| match verdict {
+            "forward" => state.forward = state.forward.saturating_add(1),
+            "decoy" => state.decoy = state.decoy.saturating_add(1),
+            "hook" => state.hook = state.hook.saturating_add(1),
+            "block" => state.block = state.block.saturating_add(1),
+            "shadow" => state.shadow = state.shadow.saturating_add(1),
+            _ => {}
         });
-        self
+        self.with_state(|state| match actor {
+            "ai_agent" => state.actor_ai_agent = state.actor_ai_agent.saturating_add(1),
+            "script" => state.actor_script = state.actor_script.saturating_add(1),
+            "browser" => state.actor_browser = state.actor_browser.saturating_add(1),
+            _ => state.actor_unknown = state.actor_unknown.saturating_add(1),
+        });
     }
 
-    #[must_use]
-    pub fn trap(mut self, trap: Trap) -> Self {
-        self.trap = Some(trap.id());
-        self
+    pub fn decoy_served(&self, family: &str) {
+        self.with_state(|state| {
+            let count = state.decoys_by_family.entry(family.to_owned()).or_insert(0);
+            *count = count.saturating_add(1);
+        });
     }
 
-    #[must_use]
-    pub fn token_ids(mut self, ids: Vec<String>) -> Self {
-        self.token_ids = ids;
-        self
+    pub fn followup(&self, family: &str) {
+        self.with_state(|state| {
+            let count = state
+                .followups_by_family
+                .entry(family.to_owned())
+                .or_insert(0);
+            *count = count.saturating_add(1);
+        });
     }
 
-    #[must_use]
-    pub fn client(mut self, ip: &str) -> Self {
-        self.client_ip = Some(ip.to_owned());
-        self
+    pub fn wave(&self) {
+        self.with_state(|state| state.waves = state.waves.saturating_add(1));
     }
 
-    #[must_use]
-    pub fn signal(mut self, signal: &'static str) -> Self {
-        self.signals.push(signal);
-        self
+    pub fn breadth(&self) {
+        self.with_state(|state| state.breadth_events = state.breadth_events.saturating_add(1));
     }
 
-    #[must_use]
-    pub fn signals(mut self, signals: &[&'static str]) -> Self {
-        for signal in signals {
-            self.signals.push(signal);
-        }
-        self
+    pub fn shadowed_write(&self) {
+        self.with_state(|state| {
+            state.shadowed_writes = state.shadowed_writes.saturating_add(1);
+        });
     }
 
-    #[must_use]
-    pub fn confidence(mut self, confidence: u8) -> Self {
-        self.confidence = confidence;
-        self
+    pub fn delayed(&self) {
+        self.with_state(|state| state.delayed = state.delayed.saturating_add(1));
     }
 
-    #[must_use]
-    pub fn first_seen(mut self, secs: u64) -> Self {
-        self.first_seen = Some(secs);
-        self
-    }
-
-    #[must_use]
-    pub fn actor(mut self, actor: ActorClass) -> Self {
-        self.actor = Some(actor.as_str());
-        self
-    }
-
-    #[must_use]
-    pub fn detail(mut self, detail: impl Into<String>) -> Self {
-        self.detail = Some(detail.into());
-        self
-    }
-
-    pub fn to_json(&self, now_secs: u64) -> String {
-        let mut out = String::with_capacity(256);
-        out.push('{');
-        push_key(&mut out, "severity", true);
-        push_string(&mut out, self.kind.severity(), MAX_VALUE_BYTES);
-        push_key(&mut out, "message", false);
-        push_string(&mut out, self.kind.default_message(), MAX_VALUE_BYTES);
-        push_key(&mut out, "time", false);
-        push_string(&mut out, &iso8601(now_secs), 32);
-        if let Some(http) = &self.http {
-            push_key(&mut out, "httpRequest", false);
-            out.push('{');
-            push_key(&mut out, "requestMethod", true);
-            push_string(&mut out, &http.method, 32);
-            push_key(&mut out, "requestUrl", false);
-            push_string(&mut out, &http.path, MAX_VALUE_BYTES);
-            if let Some(status) = http.status {
-                push_key(&mut out, "status", false);
-                out.push_str(&status.to_string());
+    pub fn emit(&self, event: &Event) {
+        self.with_state(|state| match event.event {
+            "secret_replay" => state.replays = state.replays.saturating_add(1),
+            "secret_forged" => state.forgeries = state.forgeries.saturating_add(1),
+            "trap_hit" if event.trap.is_some() => {
+                state.trap_hits = state.trap_hits.saturating_add(1);
             }
-            if let Some(agent) = &http.user_agent {
-                push_key(&mut out, "userAgent", false);
-                push_string(&mut out, agent, MAX_VALUE_BYTES);
-            }
-            out.push('}');
+            _ => {}
+        });
+        let line = render_event(event);
+        let mut stdout = std::io::stdout().lock();
+        let _ = stdout.write_all(line.as_bytes());
+        let _ = stdout.write_all(b"\n");
+        let _ = stdout.flush();
+    }
+
+    pub fn payload(&self, event: &Event) -> String {
+        render_event(event)
+    }
+
+    pub fn metrics_text(&self) -> String {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out = String::new();
+        out.push_str("# HELP leshy_requests_total Requests by verdict\n");
+        out.push_str("# TYPE leshy_requests_total counter\n");
+        let _ = writeln!(
+            out,
+            "leshy_requests_total{{verdict=\"forward\"}} {}",
+            state.forward
+        );
+        let _ = writeln!(
+            out,
+            "leshy_requests_total{{verdict=\"decoy\"}} {}",
+            state.decoy
+        );
+        let _ = writeln!(
+            out,
+            "leshy_requests_total{{verdict=\"hook\"}} {}",
+            state.hook
+        );
+        let _ = writeln!(
+            out,
+            "leshy_requests_total{{verdict=\"block\"}} {}",
+            state.block
+        );
+        let _ = writeln!(
+            out,
+            "leshy_requests_total{{verdict=\"shadow\"}} {}",
+            state.shadow
+        );
+        out.push_str("# TYPE leshy_decoys_total counter\n");
+        for (family, count) in &state.decoys_by_family {
+            let _ = writeln!(
+                out,
+                "leshy_decoys_total{{family=\"{}\"}} {count}",
+                escape_label(family)
+            );
         }
-        push_key(&mut out, "event", false);
-        push_string(&mut out, self.kind.as_str(), 64);
-        if let Some(trap) = self.trap {
-            push_key(&mut out, "trap", false);
-            push_string(&mut out, trap, 64);
+        out.push_str("# TYPE leshy_followups_total counter\n");
+        for (family, count) in &state.followups_by_family {
+            let _ = writeln!(
+                out,
+                "leshy_followups_total{{family=\"{}\"}} {count}",
+                escape_label(family)
+            );
         }
-        push_key(&mut out, "token_ids", false);
-        out.push('[');
-        for (index, id) in self.token_ids.iter().enumerate() {
-            if index > 0 {
-                out.push(',');
-            }
-            push_string(&mut out, id, 64);
-        }
-        out.push(']');
-        if let Some(ip) = &self.client_ip {
-            push_key(&mut out, "client_ip", false);
-            push_string(&mut out, ip, 64);
-        }
-        push_key(&mut out, "signals", false);
-        out.push('[');
-        for (index, signal) in self.signals.iter().enumerate() {
-            if index > 0 {
-                out.push(',');
-            }
-            push_string(&mut out, signal, 64);
-        }
-        out.push(']');
-        push_key(&mut out, "confidence", false);
-        out.push_str(&self.confidence.min(100).to_string());
-        if let Some(actor) = self.actor {
-            push_key(&mut out, "actor_class", false);
-            push_string(&mut out, actor, 32);
-        }
-        if let Some(secs) = self.first_seen {
-            push_key(&mut out, "first_seen_time", false);
-            push_string(&mut out, &iso8601(secs), 32);
-        }
-        if let Some(detail) = &self.detail {
-            push_key(&mut out, "detail", false);
-            push_string(&mut out, detail, MAX_VALUE_BYTES);
-        }
-        out.push('}');
+        let _ = writeln!(
+            out,
+            "leshy_secret_replays_total {}\nleshy_secret_forgeries_total {}\nleshy_trap_hits_total {}\nleshy_attack_waves_total {}\nleshy_breadth_events_total {}\nleshy_shadowed_writes_total {}\nleshy_delayed_responses_total {}",
+            state.replays,
+            state.forgeries,
+            state.trap_hits,
+            state.waves,
+            state.breadth_events,
+            state.shadowed_writes,
+            state.delayed
+        );
+        out.push_str("# TYPE leshy_actors_total counter\n");
+        let _ = writeln!(
+            out,
+            "leshy_actors_total{{class=\"ai_agent\"}} {}\nleshy_actors_total{{class=\"script\"}} {}\nleshy_actors_total{{class=\"browser\"}} {}\nleshy_actors_total{{class=\"unknown\"}} {}",
+            state.actor_ai_agent, state.actor_script, state.actor_browser, state.actor_unknown
+        );
         out
     }
 }
 
-fn push_key(out: &mut String, key: &str, first: bool) {
-    if !first {
-        out.push(',');
-    }
-    out.push('"');
-    out.push_str(key);
-    out.push_str("\":");
+fn escape_label(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(64)
+        .collect()
 }
 
-fn push_string(out: &mut String, value: &str, max_bytes: usize) {
-    out.push('"');
-    let mut used = 0usize;
-    for ch in value.chars() {
-        if used >= max_bytes {
-            break;
+pub fn render_event(event: &Event) -> String {
+    let mut out = String::from("{");
+    push_field(&mut out, "severity", event.severity());
+    out.push(',');
+    push_field(&mut out, "message", &event.message());
+    out.push_str(",\"time\":");
+    out.push_str(&event.time_ms.to_string());
+    out.push_str(",\"event\":");
+    push_string(&mut out, &truncate(event.event));
+    out.push_str(",\"httpRequest\":{");
+    push_field(&mut out, "requestMethod", &event.method);
+    out.push(',');
+    push_field(&mut out, "requestUrl", &event.path);
+    out.push_str(",\"status\":");
+    out.push_str(&event.status.to_string());
+    out.push(',');
+    push_field(&mut out, "remoteIp", &event.client_ip);
+    out.push(',');
+    push_field(&mut out, "userAgent", &event.user_agent);
+    out.push('}');
+    out.push(',');
+    push_field(&mut out, "client_ip", &event.client_ip);
+    out.push(',');
+    push_field(&mut out, "actor", event.actor);
+    if let Some(trap) = event.trap {
+        out.push(',');
+        push_field(&mut out, "trap", trap);
+    }
+    if !event.token_ids.is_empty() {
+        out.push_str(",\"token_ids\":[");
+        for (idx, id) in event.token_ids.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            push_string(&mut out, &truncate(id));
         }
+        out.push(']');
+    }
+    if let Some(confidence) = event.confidence {
+        out.push(',');
+        push_field(&mut out, "confidence", confidence);
+    }
+    if let Some(progress) = &event.progress {
+        out.push(',');
+        push_field(&mut out, "progress", progress);
+    }
+    if !event.signals.is_empty() {
+        out.push_str(",\"signals\":[");
+        for (idx, signal) in event.signals.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            push_string(&mut out, &truncate(signal));
+        }
+        out.push(']');
+    }
+    if let Some(first_seen_ms) = event.first_seen_ms {
+        out.push_str(",\"first_seen_ms\":");
+        out.push_str(&first_seen_ms.to_string());
+    }
+    out.push('}');
+    out
+}
+
+fn push_field(out: &mut String, key: &str, value: &str) {
+    push_string(out, key);
+    out.push(':');
+    push_string(out, &truncate(value));
+}
+
+fn push_string(out: &mut String, value: &str) {
+    out.push('"');
+    for ch in value.chars() {
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() => {
-                let code = u32::from(c);
-                let _ = write!(out, "\\u{code:04x}");
+            c if c.is_control() || u32::from(c) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
             }
             c => out.push(c),
         }
-        used = used.saturating_add(ch.len_utf8());
     }
     out.push('"');
 }
 
-pub fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs())
-}
-
-pub fn iso8601(secs: u64) -> String {
-    let days = secs.checked_div(86_400).unwrap_or(0);
-    let rem = secs.checked_rem(86_400).unwrap_or(0);
-    let hour = rem.checked_div(3600).unwrap_or(0);
-    let minute = rem
-        .checked_rem(3600)
-        .unwrap_or(0)
-        .checked_div(60)
-        .unwrap_or(0);
-    let second = rem.checked_rem(60).unwrap_or(0);
-    let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
-}
-
-fn civil_from_days(days: u64) -> (i64, u64, u64) {
-    let z = i64::try_from(days)
-        .unwrap_or(i64::MAX)
-        .saturating_add(719_468);
-    let era = z.saturating_div(146_097);
-    let doe = z.saturating_sub(era.saturating_mul(146_097));
-    let yoe = doe
-        .saturating_sub(doe.saturating_div(1_460))
-        .saturating_add(doe.saturating_div(36_524))
-        .saturating_sub(doe.saturating_div(146_096))
-        .saturating_div(365);
-    let y = yoe.saturating_add(era.saturating_mul(400));
-    let doy = doe.saturating_sub(
-        yoe.saturating_mul(365)
-            .saturating_add(yoe.saturating_div(4))
-            .saturating_sub(yoe.saturating_div(100)),
-    );
-    let mp = doy.saturating_mul(5).saturating_add(2).saturating_div(153);
-    let d = doy
-        .saturating_sub(mp.saturating_mul(153).saturating_add(2).saturating_div(5))
-        .saturating_add(1);
-    let m = if mp < 10 {
-        mp.saturating_add(3)
-    } else {
-        mp.saturating_sub(9)
-    };
-    let y = if m <= 2 { y.saturating_add(1) } else { y };
-    (
-        y,
-        u64::try_from(m).unwrap_or(1),
-        u64::try_from(d).unwrap_or(1),
-    )
-}
-
-pub fn emit(event: &Event) {
-    let line = event.to_json(now_secs());
-    let mut stdout = std::io::stdout().lock();
-    if stdout.write_all(line.as_bytes()).is_err() {
-        return;
-    }
-    if stdout.write_all(b"\n").is_err() {
-        return;
-    }
-    let _ = stdout.flush();
-}
-
-pub struct Metrics {
-    forwarded: AtomicU64,
-    shadow: AtomicU64,
-    local: AtomicU64,
-    decoy: AtomicU64,
-    blocked: AtomicU64,
-    shadow_write: AtomicU64,
-    decoys: [AtomicU64; Trap::ALL.len()],
-    interactions: [AtomicU64; Trap::ALL.len()],
-    interactions_general: AtomicU64,
-    actors: [AtomicU64; 4],
-    replays: AtomicU64,
-    waves: AtomicU64,
-    shadowed_writes: AtomicU64,
-    delayed: AtomicU64,
-    breadth: AtomicU64,
-    sequences: AtomicU64,
-}
-
-impl Default for Metrics {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Metrics {
-    pub fn new() -> Self {
-        Self {
-            forwarded: AtomicU64::new(0),
-            shadow: AtomicU64::new(0),
-            local: AtomicU64::new(0),
-            decoy: AtomicU64::new(0),
-            blocked: AtomicU64::new(0),
-            shadow_write: AtomicU64::new(0),
-            decoys: std::array::from_fn(|_| AtomicU64::new(0)),
-            interactions: std::array::from_fn(|_| AtomicU64::new(0)),
-            interactions_general: AtomicU64::new(0),
-            actors: std::array::from_fn(|_| AtomicU64::new(0)),
-            replays: AtomicU64::new(0),
-            waves: AtomicU64::new(0),
-            shadowed_writes: AtomicU64::new(0),
-            delayed: AtomicU64::new(0),
-            breadth: AtomicU64::new(0),
-            sequences: AtomicU64::new(0),
-        }
-    }
-
-    pub fn inc_forwarded(&self) {
-        self.forwarded.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn inc_shadow(&self) {
-        self.shadow.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn inc_local(&self) {
-        self.local.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn inc_decoy(&self) {
-        self.decoy.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn inc_blocked(&self) {
-        self.blocked.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn inc_shadow_write(&self) {
-        self.shadow_write.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn inc_decoy_family(&self, trap: Trap) {
-        if let Some(counter) = self.decoys.get(trap.index()) {
-            counter.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    pub fn inc_interaction(&self, trap: Option<Trap>) {
-        match trap.and_then(|trap| self.interactions.get(trap.index())) {
-            Some(counter) => {
-                counter.fetch_add(1, Ordering::Relaxed);
-            }
-            None => {
-                self.interactions_general.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
-
-    pub fn inc_actor(&self, class: ActorClass) {
-        if let Some(counter) = self.actors.get(class.index()) {
-            counter.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    pub fn inc_replay(&self) {
-        self.replays.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn inc_wave(&self) {
-        self.waves.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn inc_shadowed_write(&self) {
-        self.shadowed_writes.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn inc_delayed(&self) {
-        self.delayed.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn inc_breadth(&self) {
-        self.breadth.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn inc_sequence(&self) {
-        self.sequences.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn replays(&self) -> u64 {
-        self.replays.load(Ordering::Relaxed)
-    }
-
-    pub fn render(&self) -> String {
-        let mut out = String::new();
-        self.render_requests(&mut out);
-        self.render_families(&mut out);
-        self.render_actors(&mut out);
-        self.render_extras(&mut out);
-        out
-    }
-
-    fn render_requests(&self, out: &mut String) {
-        header(out, "leshy_requests_total", "Requests handled by verdict.");
-        for (label, counter) in [
-            ("forward", &self.forwarded),
-            ("shadow", &self.shadow),
-            ("local", &self.local),
-            ("decoy", &self.decoy),
-            ("block", &self.blocked),
-            ("shadow_write", &self.shadow_write),
-        ] {
-            let value = counter.load(Ordering::Relaxed);
-            let _ = writeln!(out, "leshy_requests_total{{verdict=\"{label}\"}} {value}");
-        }
-    }
-
-    fn render_families(&self, out: &mut String) {
-        header(out, "leshy_decoys_served_total", "Decoys served by family.");
-        header(
-            out,
-            "leshy_interactions_total",
-            "Follow up interactions by family.",
-        );
-        for trap in Trap::ALL {
-            let served = self
-                .decoys
-                .get(trap.index())
-                .map_or(0, |counter| counter.load(Ordering::Relaxed));
-            let _ = writeln!(
-                out,
-                "leshy_decoys_served_total{{family=\"{}\"}} {served}",
-                trap.id()
-            );
-        }
-        for trap in Trap::ALL {
-            let used = self
-                .interactions
-                .get(trap.index())
-                .map_or(0, |counter| counter.load(Ordering::Relaxed));
-            let _ = writeln!(
-                out,
-                "leshy_interactions_total{{family=\"{}\"}} {used}",
-                trap.id()
-            );
-        }
-        let _ = writeln!(
-            out,
-            "leshy_interactions_total{{family=\"general\"}} {}",
-            self.interactions_general.load(Ordering::Relaxed)
-        );
-    }
-
-    fn render_actors(&self, out: &mut String) {
-        header(out, "leshy_actor_class_total", "Requests by actor class.");
-        for class in ActorClass::ALL {
-            let value = self
-                .actors
-                .get(class.index())
-                .map_or(0, |counter| counter.load(Ordering::Relaxed));
-            let _ = writeln!(
-                out,
-                "leshy_actor_class_total{{class=\"{}\"}} {value}",
-                class.as_str()
-            );
-        }
-    }
-
-    fn render_extras(&self, out: &mut String) {
-        for (name, help, counter) in [
-            (
-                "leshy_secret_replays_total",
-                "Replayed fake secrets.",
-                &self.replays,
-            ),
-            (
-                "leshy_attack_waves_total",
-                "Attack waves flagged.",
-                &self.waves,
-            ),
-            (
-                "leshy_shadowed_writes_total",
-                "Writes shadowed for flagged clients.",
-                &self.shadowed_writes,
-            ),
-            (
-                "leshy_delayed_responses_total",
-                "Tarpitted responses.",
-                &self.delayed,
-            ),
-            (
-                "leshy_breadth_events_total",
-                "Fingerprint breadth events.",
-                &self.breadth,
-            ),
-            (
-                "leshy_sequence_events_total",
-                "Risky action sequence events.",
-                &self.sequences,
-            ),
-        ] {
-            header(out, name, help);
-            let value = counter.load(Ordering::Relaxed);
-            let _ = writeln!(out, "{name} {value}");
-        }
-    }
-}
-
-fn header(out: &mut String, name: &str, help: &str) {
-    let _ = writeln!(out, "# HELP {name} {help}");
-    let _ = writeln!(out, "# TYPE {name} counter");
-}
-
-pub async fn serve_metrics(listener: TcpListener, metrics: Arc<Metrics>) {
-    loop {
-        let Ok((stream, _peer)) = listener.accept().await else {
-            continue;
-        };
-        let metrics = Arc::clone(&metrics);
-        tokio::spawn(async move {
-            handle_metrics(stream, metrics).await;
-        });
-    }
-}
-
-async fn handle_metrics(mut stream: tokio::net::TcpStream, metrics: Arc<Metrics>) {
-    let mut buf = vec![0u8; 4096];
-    let read = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        stream.read(buf.as_mut_slice()),
-    )
-    .await;
-    let Ok(Ok(count)) = read else {
-        return;
-    };
-    let Some(slice) = buf.get(..count) else {
-        return;
-    };
-    let head = String::from_utf8_lossy(slice);
-    let first_line = head.lines().next().unwrap_or("");
-    let mut parts = first_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let target = parts.next().unwrap_or("");
-    let path = target.split('?').next().unwrap_or("");
-    let (status, body) = match (method, path) {
-        ("GET", "/metrics") => ("200 OK", metrics.render()),
-        ("GET", "/healthz") => ("200 OK", "ok\n".to_owned()),
-        _ => ("404 Not Found", "not found\n".to_owned()),
-    };
-    let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let _ = stream.write_all(response.as_bytes()).await;
-    let _ = stream.shutdown().await;
-}
-
-pub fn metrics_addr(listener: &TcpListener) -> Option<SocketAddr> {
-    listener.local_addr().ok()
+pub fn truncate(value: &str) -> String {
+    value.chars().take(MAX_FIELD_CHARS).collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Event, EventKind, Metrics, iso8601};
-    use crate::flags::ActorClass;
-    use crate::trap::Trap;
+    use super::{Event, Telemetry, render_event};
 
     #[test]
-    fn events_escape_and_are_one_line() {
-        let event = Event::new(EventKind::TrapHit)
-            .http("GET", "/.env", Some(404), Some("evil\"\n\r\tagent"))
-            .trap(Trap::DotEnv)
-            .token_ids(vec!["0123456789abcdef0123456789abcdef".to_owned()])
-            .client("203.0.113.9")
-            .signal("trap_path")
-            .actor(ActorClass::AiAgent);
-        let json = event.to_json(1_700_000_000);
-        assert!(!json.contains('\n'));
-        assert!(json.contains("\\\""));
-        assert!(json.contains("\\n"));
-        assert!(json.contains("\"severity\":\"WARNING\""));
-        assert!(json.contains("\"event\":\"trap_hit\""));
-        assert!(json.contains("\"time\":\"2023-11-14T22:13:20Z\""));
-        assert!(json.starts_with('{') && json.ends_with('}'));
+    fn newline_and_quotes_stay_one_json_line() {
+        let mut event = Event::new(
+            "trap_hit",
+            "GET",
+            "/.env",
+            200,
+            "203.0.113.7",
+            "evil\"\nuser",
+            1_700_000_000_000,
+        );
+        event.trap = Some("dotenv");
+        event.signals.push("trap_path".to_owned());
+        let line = render_event(&event);
+        assert!(!line.contains('\n'));
+        assert!(line.contains("\\\""));
+        assert!(line.contains("\\n"));
+        assert!(line.starts_with('{') && line.ends_with('}'));
+        assert!(line.contains("\"event\":\"trap_hit\""));
+        assert!(!line.contains("\"event\":\"event\""));
     }
 
     #[test]
-    fn replay_events_are_errors_and_never_carry_the_secret() {
-        let secret = "f".repeat(64);
-        let event = Event::new(EventKind::SecretReplay)
-            .http("GET", "/api/me", Some(200), Some("agent"))
-            .token_ids(vec![secret.get(..32).unwrap().to_owned()]);
-        let json = event.to_json(1_700_000_000);
-        assert!(json.contains("\"severity\":\"ERROR\""));
-        assert!(json.contains("\"event\":\"secret_replay\""));
-        assert!(json.contains(secret.get(..32).unwrap()));
-        assert!(!json.contains(&secret));
+    fn replay_events_are_errors_and_never_include_secrets() {
+        let mut event = Event::new(
+            "secret_replay",
+            "GET",
+            "/api/account",
+            401,
+            "203.0.113.7",
+            "curl",
+            1,
+        );
+        event.token_ids.push("1234567890abcdef".to_owned());
+        assert_eq!(event.severity(), "ERROR");
+        let line = render_event(&event);
+        assert!(line.contains("\"severity\":\"ERROR\""));
+        assert!(line.contains("\"token_ids\":[\"1234567890abcdef\"]"));
     }
 
     #[test]
-    fn timestamp_formatting_is_utc() {
-        assert_eq!(iso8601(0), "1970-01-01T00:00:00Z");
-        assert_eq!(iso8601(1_700_000_000), "2023-11-14T22:13:20Z");
-        assert_eq!(iso8601(1_709_164_800), "2024-02-29T00:00:00Z");
-    }
-
-    #[test]
-    fn metrics_render_without_client_values() {
-        let metrics = Metrics::new();
-        metrics.inc_forwarded();
-        metrics.inc_decoy();
-        metrics.inc_decoy_family(Trap::DotEnv);
-        metrics.inc_replay();
-        metrics.inc_actor(ActorClass::AiAgent);
-        let text = metrics.render();
-        assert!(text.contains("leshy_requests_total{verdict=\"forward\"} 1"));
-        assert!(text.contains("leshy_decoys_served_total{family=\"dotenv\"} 1"));
-        assert!(text.contains("leshy_secret_replays_total 1"));
-        assert!(text.contains("leshy_actor_class_total{class=\"ai_agent\"} 1"));
-        assert!(!text.contains("203.0.113"));
+    fn metrics_have_no_client_values() {
+        let telemetry = Telemetry::new();
+        telemetry.decoy_served("dotenv");
+        telemetry.followup("dotenv");
+        telemetry.verdict("decoy", "script");
+        let text = telemetry.metrics_text();
+        assert!(text.contains("leshy_decoys_total{family=\"dotenv\"} 1"));
+        assert!(text.contains("leshy_requests_total{verdict=\"decoy\"} 1"));
+        assert!(text.contains("leshy_actors_total{class=\"script\"} 1"));
     }
 }

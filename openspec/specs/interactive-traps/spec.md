@@ -69,3 +69,15 @@ The system SHALL provide an HTML sign-in honeypot under `LESHY_PREFIX` with emai
 #### Scenario: Oversized submission
 - **WHEN** a client posts more than 16 KiB to the honeypot sign-in
 - **THEN** the upstream receives the full body while the honeypot reflects no excess input
+
+### Requirement: Fake package registry
+The system SHALL answer npm and PyPI metadata, tarball and wheel paths with a registry that answers 401 or 403 and leaks a read-only CI token, SHALL name its packages after the deployment's own host and never a third party name, SHALL stall a package download for a bounded key derived time when `LESHY_TARPIT_MS` is set and then fail, and SHALL ship no install script or executable content.
+
+#### Scenario: Install attempt
+- **WHEN** a client uses the leaked CI token to download the internal package
+- **THEN** the download stalls within the configured bound, fails, and a trap hit is recorded
+
+#### Scenario: Own name
+- **WHEN** the fake registry names a package
+- **THEN** the name is derived from the deployment's own host
+

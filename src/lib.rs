@@ -1,14 +1,15 @@
-//! spec: openspec/changes/bootstrap-leshy/specs/configuration/spec.md
-
-pub mod catalog;
+pub mod actions;
+pub mod bombs;
 pub mod config;
 pub mod confusion;
+pub mod dashboard;
+pub mod decoys;
+pub mod detection;
 pub mod flags;
 pub mod hooks;
 pub mod interactive;
 pub mod maze;
 pub mod proxy;
-pub mod render;
 pub mod reply;
 pub mod routes;
 pub mod secret;

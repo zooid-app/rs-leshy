@@ -1,6 +1,3 @@
-## Purpose
-Translate flags, secret replays and mode settings into report, decoy or block responses while keeping client identity unspoofable and flag memory bounded.
-
 ## ADDED Requirements
 
 ### Requirement: The mode decides the response

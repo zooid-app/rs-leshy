@@ -1,6 +1,3 @@
-## Purpose
-Send flagged clients to an optional shadow upstream while keeping reserved-prefix hooks local and returning 502 when the shadow is unreachable.
-
 ## ADDED Requirements
 
 ### Requirement: Flagged clients can be sent to a copy
