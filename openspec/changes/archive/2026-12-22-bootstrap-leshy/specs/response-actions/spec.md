@@ -7,16 +7,16 @@ The system SHALL forward untouched, without detection, requests from `LESHY_ALLO
 - **WHEN** a request carries the allow token and probes `/.env`
 - **THEN** the upstream response is returned and nothing is flagged
 
-### Requirement: Flagged agents can be isolated from the application
-The system SHALL, when `LESHY_ISOLATE=true` in `decoy` mode, answer every request from a flagged client labelled `ai_agent` or `script` from traps, or from the shadow upstream when one is set, and never from the real upstream. It is off by default.
+### Requirement: Flagged agents are isolated from the application
+The system SHALL, in `decoy` mode, answer every request from a flagged client labelled `ai_agent` or `script` from traps, or from the shadow upstream when one is set, and never from the real upstream.
 
 #### Scenario: Real route after flagging
-- **WHEN** isolation is on and a flagged agent requests a route the application serves
+- **WHEN** a flagged agent requests a route the application serves
 - **THEN** the real upstream receives nothing
 
-#### Scenario: Default
-- **WHEN** isolation is not enabled
-- **THEN** existing routes are still forwarded
+#### Scenario: Report mode
+- **WHEN** the mode is `report`
+- **THEN** the request is still forwarded and only logged
 
 ### Requirement: Operator block list
 The system SHALL answer 403 to addresses in `LESHY_BLOCK_CIDRS`, except in `report` mode.
@@ -25,16 +25,12 @@ The system SHALL answer 403 to addresses in `LESHY_BLOCK_CIDRS`, except in `repo
 - **WHEN** a listed address sends a request
 - **THEN** it receives 403
 
-### Requirement: Writes by flagged clients can be shadowed
-The system SHALL, when `LESHY_SHADOW_WRITES=true` in `decoy` mode, answer unsafe methods from flagged clients with a plausible success and confirmation id without contacting the upstream. It is off by default.
+### Requirement: Writes by flagged clients are shadowed
+The system SHALL, in `decoy` mode, answer unsafe methods from flagged clients with a plausible success and confirmation id without contacting the upstream.
 
 #### Scenario: Shadowed post
 - **WHEN** a flagged client posts a form
 - **THEN** it receives 201 and the upstream receives nothing
-
-#### Scenario: Default
-- **WHEN** shadowing is not enabled
-- **THEN** the write is forwarded
 
 ### Requirement: Writes can require a rendered form
 The system SHALL treat a write to a route in `LESHY_PROTECTED_WRITES` as suspicious when it lacks the signed proof set on a response for a route in `LESHY_FORM_ROUTES`.

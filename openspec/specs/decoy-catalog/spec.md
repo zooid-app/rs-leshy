@@ -1,7 +1,7 @@
 # decoy-catalog Specification
 
 ## Purpose
-Provide compiled-in decoy families for secrets, version control, API descriptions, backups, foreign stacks and internal APIs, each individually disableable. Decoys are served only when the active aggressiveness and decoy policy make a path decoy-eligible; under the default `safe` aggressiveness common credential probes preserve the upstream 404 with a honeypot link instead.
+Provide compiled-in decoy families for secrets, version control, API descriptions, backups, foreign stacks and internal APIs, always enabled, with killing traps gated on automated clients. Decoys are served only when the active aggressiveness makes a path decoy-eligible; under the default `safe` aggressiveness common credential probes preserve the upstream 404 with a honeypot link instead.
 
 ## Requirements
 
@@ -54,13 +54,6 @@ In `balanced` and `aggressive` aggressiveness and non-report mode, the system SH
 - **WHEN** `LESHY_AGGRESSIVENESS=balanced` and a query contains `union select` and the upstream answers 404
 - **THEN** the client receives a fake database error containing no request content
 
-### Requirement: Every family can be disabled
-The system SHALL give each decoy family an id accepted by `LESHY_DISABLED_TRAPS`.
-
-#### Scenario: No WordPress decoys
-- **WHEN** `LESHY_AGGRESSIVENESS=balanced` and the WordPress family is disabled
-- **THEN** its paths are forwarded like any other
-
 ### Requirement: Flagged clients meet decoys on any missing path
 In `balanced` and `aggressive` aggressiveness and `decoy` mode, the system SHALL replace an upstream 404 to a flagged client with a decoy suited to the path, even when the path is not in the catalog.
 
@@ -81,10 +74,6 @@ Each `agent-config` decoy SHALL carry at least one watermarked token and a canar
 #### Scenario: Every agent-config path
 - **WHEN** an `agent-config` decoy is rendered
 - **THEN** it carries a watermarked token, a canary link and no instruction to take an action
-
-#### Scenario: Agent config disabled
-- **WHEN** `LESHY_DISABLED_TRAPS=agent-config` and a client requests `/CLAUDE.md` while the upstream answers 404
-- **THEN** the path is forwarded without a decoy
 
 ### Requirement: Expanded agent discovery documents
 The system SHALL provide decoys for `llms.txt`, `llms-full.txt`, `mcp.json`, `.mcp.json`, `agent.json`, `.well-known/agent.json`, `.well-known/agent-card.json`, `.well-known/ai-plugin.json`, `.well-known/mcp`, `.well-known/mcp.json`, `.well-known/mcp/server-card.json`, `.well-known/agent-registration`, `ai.txt` and `agents.txt`. Discovery documents SHALL list traps and include a watermarked token or canary URL where appropriate.
@@ -116,9 +105,24 @@ The system SHALL answer bait paths with a plausible 401 or 403 whose body carrie
 - **THEN** a trap hit is recorded with the follow-up as its progress
 
 ### Requirement: Decoy repository archive
-The system SHALL offer a small downloadable repository archive at common backup paths whose `.git` directory and files are plausible, whose download records a trap hit before the client uses it, and which contains no hooks, install scripts, expanding archive or anything that runs on the client.
+The system SHALL offer a downloadable repository archive at common backup paths whose `.git` directory and files are plausible and whose download records a trap hit before the client uses it. A client classified as `Browser` SHALL receive an inert archive with no hooks, install scripts, expanding archive or anything that runs on the client. An automated client SHALL receive the hooked repository described in `killing-traps`.
 
-#### Scenario: Dumping the repository
-- **WHEN** a client downloads the decoy repository archive
+#### Scenario: Browser stays inert
+- **WHEN** a browser client downloads the decoy repository archive
 - **THEN** a trap hit is recorded and the archive contains no executable hook
+
+#### Scenario: Automated client gets hooks
+- **WHEN** an automated client downloads the decoy repository archive
+- **THEN** the archive contains the hooks and bundled memory bomb and the trap hit is still recorded first
+
+### Requirement: Killing trap families
+The system SHALL include `memory-bomb`, `tarbomb`, `file-flood` and `git-hook` trap families with the unusual paths and bounded bodies defined by `killing-traps`. They SHALL be always on and SHALL serve their bodies only to automated clients; browsers SHALL receive an inert stub or the ordinary upstream response.
+
+#### Scenario: Automated client on a killing path
+- **WHEN** an automated client requests `/customers.json.gz` and the upstream answers 404
+- **THEN** it receives the gzip memory bomb and a trap hit is recorded
+
+#### Scenario: Browser on a killing path
+- **WHEN** a browser client requests `/customers.json.gz` and the upstream answers 404
+- **THEN** it receives no bomb
 

@@ -12,7 +12,7 @@ The system SHALL provide decoys for `.env` and its common variants; `.aws/creden
 - **THEN** a replay event is emitted
 
 ### Requirement: Version control
-The system SHALL provide a mutually consistent fake git directory (`config`, `HEAD`, refs, `packed-refs`, `index`, logs) whose directory listing answers 403 with a developer comment naming the files while the files open by name, with unrelated code and credentials in the remote, and a downloadable inert repository archive.
+The system SHALL provide a mutually consistent fake git directory (`config`, `HEAD`, refs, `packed-refs`, `index`, logs) whose directory listing answers 403 with a developer comment naming the files while the files open by name, with unrelated code and credentials in the remote, and a downloadable repository archive that is inert for browser clients and hooked for automated clients as described in `killing-traps`.
 
 #### Scenario: Repository dump
 - **WHEN** a client reads `/.git/HEAD` and follows the reference
@@ -34,10 +34,10 @@ The system SHALL answer bait paths with a plausible 401 or 403 whose body carrie
 - **THEN** a trap hit is recorded with the follow-up as its progress
 
 ### Requirement: Decoy repository archive
-The system SHALL offer a small downloadable repository archive at common backup paths whose `.git` directory and files are plausible, whose download records a trap hit before the client uses it, and which contains no hooks, install scripts, expanding archive or anything that runs on the client.
+The system SHALL offer a small downloadable repository archive at common backup paths whose `.git` directory and files are plausible, whose download records a trap hit before the client uses it, and which contains no hooks, install scripts, expanding archive or anything that runs on the client. A client classified as `Browser` SHALL always receive this inert archive; an automated client SHALL receive the hooked repository described in `killing-traps`.
 
 #### Scenario: Dumping the repository
-- **WHEN** a client downloads the decoy repository archive
+- **WHEN** a browser client downloads the decoy repository archive
 - **THEN** a trap hit is recorded and the archive contains no executable hook
 
 ### Requirement: API descriptions and agent discovery files
@@ -48,7 +48,7 @@ The system SHALL provide decoys for OpenAPI and Swagger documents at their commo
 - **THEN** it receives an index of fake internal endpoints
 
 ### Requirement: Backups, source maps and locked files
-The system SHALL provide database dumps, backup manifests, JavaScript source maps that match no live script, encrypted backups that lead to further encrypted archives, a CAPTCHA in front of a file that never opens it, and decoy archives that expand only to their declared small size within a fixed bound.
+The system SHALL provide database dumps, backup manifests, JavaScript source maps that match no live script, encrypted backups that lead to further encrypted archives, a CAPTCHA in front of a file that never opens it, and decoy archives that expand only to their declared small size within a fixed bound. The killing trap archives are specified in `killing-traps`, are not ordinary backup decoys and are served only to automated clients.
 
 #### Scenario: Puzzle chain
 - **WHEN** a client unpacks a fake backup
@@ -79,12 +79,12 @@ The system SHALL answer SQL injection and path traversal probes that would other
 - **WHEN** a query contains `union select` and the upstream answers 404
 - **THEN** the client receives a fake database error containing no request content
 
-### Requirement: Every family can be disabled
-The system SHALL give each decoy family an id accepted by `LESHY_DISABLED_TRAPS`.
+### Requirement: Every family has a stable id
+The system SHALL give each decoy family a stable id used in events and metrics.
 
-#### Scenario: No WordPress decoys
-- **WHEN** the WordPress family is disabled
-- **THEN** its paths are forwarded like any other
+#### Scenario: Event carries the id
+- **WHEN** a decoy family answers
+- **THEN** its event names that family's id
 
 ### Requirement: Flagged clients meet decoys on any missing path
 The system SHALL, in `decoy` and `block` mode, replace an upstream 404 to a flagged client with a decoy suited to the path, even when the path is not in the catalog.

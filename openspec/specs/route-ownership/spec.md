@@ -51,7 +51,7 @@ The system SHALL refresh the OpenAPI route table every `LESHY_OPENAPI_REFRESH_SE
 
 ### Requirement: Owned routes are authoritative
 
-When `LESHY_APP_PATHS` is non-empty or the OpenAPI document has loaded at least one path, the route table is authoritative. The system SHALL forward any path matching the table to the upstream and proxy its response for every method and status, including 404, without treating the path as a trap.
+When `LESHY_APP_PATHS` is non-empty or the OpenAPI document has loaded at least one path, the route table is authoritative. The system SHALL forward any path matching the table to the upstream and proxy its response for every method and status, including 404, without treating the path as a trap; only the ordinary breadcrumb header may be added.
 
 #### Scenario: Missing resource on a real route
 - **WHEN** `/api/users/{id}` is in the route table and the upstream answers 404 for `/api/users/999`
@@ -71,7 +71,7 @@ The system SHALL determine ownership from the current route table and check the 
 
 ### Requirement: Unmatched paths are not assumed missing
 
-When the route table is authoritative and a path matches no pattern, the system SHALL forward the request to the upstream first. It SHALL proxy any non-404 response unchanged and SHALL only consider the path trap-eligible when the upstream answers 404 and the active aggressiveness or `LESHY_DECOY_WHEN=always` makes it decoy-eligible.
+When the route table is authoritative and a path matches no pattern, the system SHALL forward the request to the upstream first. It SHALL proxy any non-404 response unchanged and SHALL only consider the path trap-eligible when the upstream answers 404 and `balanced` or `aggressive` aggressiveness makes it decoy-eligible.
 
 #### Scenario: New route missing from OpenAPI
 - **WHEN** the route table is loaded and the upstream answers 200 for a path not in the table

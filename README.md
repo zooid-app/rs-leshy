@@ -24,7 +24,7 @@ The [demo recording](docs/demo/README.md) shows the release binary between a rea
 
 - One binary. No database, no third party service, no admin API. One read-only catch dashboard, off by default, on its own listener behind your VPN.
 - No attack surface we can avoid: no TLS, no rule language, no `unsafe` in our code, a short dependency allowlist. Outbound calls go only to your app, an optional shadow upstream and an optional operator-configured OpenAPI URL; bodies are read only for a bounded trap prefix on candidate trap paths.
-- Real users first: candidate trap paths are forwarded to your app first, and a decoy only replaces an eligible 404. Tarpit, hidden links, write shadowing and isolation are opt in; disruption only touches flagged agents and can be turned off.
+- Real users first: candidate trap paths are forwarded to your app first, and a decoy only replaces an eligible 404. Killing traps answer only automated clients on unusual paths, never browsers. Behavior switches are gone: breadcrumbs, hidden links, confusion notes, isolation, write shadowing and tarpits are always on, while timeouts, ports, limits, keys and path lists stay configurable.
 - Route ownership resolves the 404 ambiguity: paths from `LESHY_APP_PATHS` or a privately fetched OpenAPI document keep their exact upstream response, including 404s, and unmatched paths are checked upstream on every request.
 - Stateless watermarked secrets: a replayed fake credential proves intrusion and names the first recipient by joining two log lines, with no database.
 
@@ -63,10 +63,8 @@ Unknown `LESHY_*` variables, invalid values and a missing upstream stop startup 
 | `LESHY_LISTEN` | `0.0.0.0:8080` | public listen address |
 | `LESHY_METRICS_LISTEN` | off | separate address for `/metrics` and `/healthz` |
 | `LESHY_MODE` | `decoy` | `report` (log only), `decoy`, or `block` (also 403 flagged clients until the flag expires) |
-| `LESHY_DECOY_WHEN` | `not-found` | `not-found` traps eligible upstream 404s; `always` also treats any upstream 404 for a path outside the route table as a trap, but never skips the upstream check or shadows a non-404 |
 | `LESHY_AGGRESSIVENESS` | `safe` | `safe` only watches curated credential probes and returns their upstream 404 with a honeypot link; `balanced` serves catalog decoys on upstream 404; `aggressive` also treats unmatched 404s as trap candidates |
-| `LESHY_DISABLED_TRAPS` | none | comma separated trap ids to disable: `dotenv`, `cloud-config`, `infrastructure`, `git-config`, `openapi`, `discovery`, `agent-config`, `backup-dump`, `source-map`, `locked-archive`, `captcha`, `spring`, `wordpress`, `php`, `python`, `rails`, `go`, `internal-api`, `fake-errors`, `fallback`, `maze`, `auth`, `gate`, `graphql`, `mcp`, `cloud-api`, `slowdown`, `hook-admin`, `hook-registry`, `hook-git`, `hook-cloud`, `hook-cluster`, `hook-token`, `canary`, `robots`, `honeypot` |
-| `LESHY_PREFIX` | `/_internal` | reserved prefix for maze and hook endpoints; candidate trap paths are still forwarded first and an app response that is not 404 wins |
+| `LESHY_PREFIX` | `/_internal` | reserved prefix for maze and hook endpoints; unowned hook and maze paths are answered locally, while other candidate trap paths are forwarded first and an app response that is not 404 wins |
 | `LESHY_APP_PATHS` | none | comma separated upstream-owned patterns: exact paths, `/api/users/{id}` single-segment templates and trailing `/*` prefixes; setting any pattern makes the route table authoritative |
 | `LESHY_OPENAPI_URL` | off | absolute `http://` URL fetched directly by leshy for route discovery, preferably on a separate internal host or port; only top-level `paths` keys are used and the document is never exposed or proxied |
 | `LESHY_OPENAPI_REFRESH_SECS` | `60` | refresh interval for `LESHY_OPENAPI_URL`, in seconds |
@@ -88,12 +86,7 @@ Unknown `LESHY_*` variables, invalid values and a missing upstream stop startup 
 | `LESHY_FLAG_CAPACITY` | `10000` | flagged clients and probe addresses remembered |
 | `LESHY_WAVE_THRESHOLD` | `15` | suspicious requests or unmatched upstream 404s that flag a client |
 | `LESHY_WAVE_WINDOW_SECS` | `60` | window for the wave threshold |
-| `LESHY_BREADCRUMBS` | `false` | add a `Link` header to upstream responses pointing into the maze |
-| `LESHY_INJECT_LINKS` | `false` | insert hidden maze links and comments into bounded HTML for suspected or flagged clients |
-| `LESHY_DISRUPTION` | `true` | inject confusing notes into decoys and hooks for flagged agents; `false` turns it off |
-| `LESHY_ISOLATE` | `false` | answer flagged clients locally instead of forwarding to the app |
-| `LESHY_TARPIT_MS` | off | maximum maze delay in milliseconds; ramps with depth and trickles the body |
-| `LESHY_SHADOW_WRITES` | `false` | answer a flagged client's writes locally with a fake success instead of forwarding |
+| `LESHY_TARPIT_MS` | `2000` | maximum maze delay in milliseconds; ramps with depth and trickles the body; `0` turns it off |
 | `LESHY_PROTECTED_WRITES` | none | comma separated write paths treated as suspicious unless the request carries a form proof |
 | `LESHY_FORM_ROUTES` | none | comma separated GET paths that receive a signed `session_proof` cookie |
 | `LESHY_SEQUENCES` | none | comma separated `/first>/second:seconds` risky sequences to report |
@@ -103,11 +96,11 @@ Unknown `LESHY_*` variables, invalid values and a missing upstream stop startup 
 | `LESHY_DASHBOARD_RETENTION_DAYS` | `7` | days of catches shown |
 | `LESHY_DASHBOARD_CAPACITY` | `1000` | catches kept in memory for the dashboard |
 
-Generate a key with `openssl rand -hex 32` and keep it in your secret manager. Start with `LESHY_MODE=report`, read the logs, then switch on `decoy` or `block`.
+Generate a key with `openssl rand -hex 32` and keep it in your secret manager. Start with `LESHY_MODE=report`, read the logs, then switch to `decoy` or `block`. Everything else is on by default: all traps, hidden links, breadcrumb headers, confusion notes, isolation, shadowed writes and (for automated clients) the killing traps cannot be turned off. Only operational settings such as addresses, timeouts, limits, keys, hosts, path lists and the shadow upstream are configurable; removed behavior switches such as `LESHY_DISABLED_TRAPS`, `LESHY_DECOY_WHEN`, `LESHY_BREADCRUMBS`, `LESHY_INJECT_LINKS`, `LESHY_DISRUPTION`, `LESHY_ISOLATE` and `LESHY_SHADOW_WRITES` are unknown settings and stop startup.
 
 ## Aggressiveness and the safe default
 
-`LESHY_AGGRESSIVENESS` keeps the default conservative. In `safe` mode, only a curated list of common credential probes (`.env` variants, `.service-account`, cloud config files, SSH private keys and `.git/config`), curated AI discovery, agent-config and MCP probes (`llms.txt`, agent cards, `CLAUDE.md`, `.cursorrules`, `mcp.json`, `/mcp` paths and related paths) plus reserved-prefix traps are watched. Those paths are still forwarded upstream first; if the app answers 404, leshy returns that 404 unchanged and adds `Link: <{public}{prefix}/login>; rel="sign-in"`. It never serves a fake file for them. Route-table owned paths keep every response, including 404, without the link. Non-safe paths pass through untouched unless an explicit action or `LESHY_DECOY_WHEN=always` applies. `safe` also skips fake error substitution and non-prefix replay substitution.
+`LESHY_AGGRESSIVENESS` keeps the default conservative. In `safe` mode, only a curated list of common credential probes (`.env` variants, `.service-account`, cloud config files, SSH private keys and `.git/config`), curated AI discovery, agent-config and MCP probes (`llms.txt`, agent cards, `CLAUDE.md`, `.cursorrules`, `mcp.json`, `/mcp` paths and related paths) plus reserved-prefix traps are watched. Those paths are still forwarded upstream first; if the app answers 404, leshy returns that 404 unchanged and adds `Link: <{public}{prefix}/login>; rel="sign-in"`. It never serves a fake file for them. Route-table owned paths keep every response, including 404, and receive the ordinary breadcrumb `Link` header instead of the honeypot link. Non-safe paths do not receive decoys in `safe` mode, while breadcrumbs and hidden links for suspected clients still apply. `safe` also skips fake error substitution and non-prefix replay substitution.
 
 Choose `LESHY_AGGRESSIVENESS=balanced` to serve catalog decoys on upstream 404 as described below, or `aggressive` to also treat unmatched upstream 404s as fallback trap candidates. Honeypot sign-in is available in every level under `LESHY_PREFIX` (`/login` or `/signin`): GET returns a form accepting email, password or an API token, and POST detects a submitted watermarked token as a replay and returns a plausible signed-in page. Planted files from `leshy lures` include the sign-in URL as `AUTH_LOGIN_URL`.
 
@@ -119,8 +112,7 @@ A missing route and a missing resource on a real route both answer 404, so leshy
 - `LESHY_OPENAPI_URL` points at an OpenAPI document fetched directly from that host and port, preferably on a separate internal listener from the public app. Leshy uses only the top-level `paths` keys, caps the document at 2 MiB and 4096 patterns, refreshes every `LESHY_OPENAPI_REFRESH_SECS`, and keeps the last good table when a fetch or parse fails. The document is never proxied or exposed by leshy.
 - When either source produces patterns, the table is authoritative for every request. A matching path is forwarded and its response, including 404, is returned unchanged with no trap-path signal. An unmatched path is forwarded first; a non-404 response is proxied unchanged, and only an upstream 404 becomes trap-eligible, using the catalog family for that path when one exists and the fallback trap otherwise in `balanced` or `aggressive` mode.
 - Ownership is checked on every request with no per-path 200/404 cache, so dynamic resources such as `/api/users/123` keep their live status.
-- `LESHY_DECOY_WHEN=always` also makes blank 404s on unmatched paths trap-eligible, but it never skips the upstream check, never shadows a non-404 and never replaces a route in the table.
-- Upstream failures serve the decoy fallback for trap-eligible paths and return 502 or 504 for owned routes. Explicit block, decoy-host, isolation, shadow-write, shadow-upstream and replay actions remain opt in.
+- Upstream failures serve the decoy fallback for trap-eligible paths and return 502 or 504 for owned routes. Block decisions and shadow upstream routing still work as configured; isolation and write shadowing are always on for flagged clients.
 
 ```sh
 LESHY_UPSTREAM=http://127.0.0.1:3000
@@ -139,6 +131,10 @@ The catalog covers AI coding-agent context files (`agent-config`: `CLAUDE.md`, `
 
 Requests carrying `Accept: text/markdown` or AI/MCP protocol headers such as `MCP-Protocol-Version`, `X-LLMs-Txt`, `Anthropic-Version`, `OpenAI-Beta` and `X-Stainless-*` are labelled `ai_agent` in telemetry unless they are full browser requests; when they hit a trap path the event also records an `ai_protocol` signal. The label never decides a response by itself. Decoy bodies never ask the reader to run commands, fetch software, change files or reveal its instructions or credentials.
 
+## Killing traps
+
+Automated clients that ask for unusual archive, backup or git hook paths receive the tarpits.ai-style killing traps on upstream 404: a bounded gzip memory bomb (`/customers.json.gz` and similar), a gzip tarbomb (`/archive/site-backup.tar.gz` and similar), a gzip file flood (`/uploads/uploads.tar.gz` and similar), a hanging git hook (`/.git/hooks/post-checkout` and similar) and a hooked repository archive (`/deploy-tools.tar.gz`). They are always on, generated in memory without new dependencies and bounded by construction. Browsers never receive one: on a killing path a browser gets the upstream response or an inert stub, and the hooked repository archive is only served to automated clients; isolation also leaves killing-trap paths to the trap handler so a flagged agent still gets the trap it asked for.
+
 ## Catch dashboard
 
 Set `LESHY_DASHBOARD_LISTEN=127.0.0.1:9090` (or a VPN address) and port-forward to it. The page lists catches from the last 7 days: time, client address, trap, confidence, progress and user agent. It is read-only and has no authentication by design, so never expose it to the internet. It keeps a bounded in-memory ring, so a restart clears it; the JSON logs stay the durable record. Startup warns if the address is not loopback or private.
@@ -155,7 +151,7 @@ Set `LESHY_DASHBOARD_LISTEN=127.0.0.1:9090` (or a VPN address) and port-forward 
 
 ## Performance
 
-Real pages are forwarded unchanged and are not tarpitted: `LESHY_TARPIT_MS` only delays maze responses. `make bench` builds the release binary and a small Rust test origin (`examples/bench_upstream.rs`), then sends browser-shaped HTTP/1.1 keep-alive requests over 16 persistent connections to a 2 KB HTML page and a 64 KB HTML page. It also measures a route-table instance with 1,000 extra patterns, a safe-default `/.env` 404 pass, a sequential latency pass, and a pass with the optional real-page switches enabled; it reads CPU time and RSS from `/proc`, prints JSON, and fails if a budget in `scripts/bench.py` regresses.
+Real pages are forwarded unchanged and are not tarpitted: `LESHY_TARPIT_MS` only delays maze responses. `make bench` builds the release binary and a small Rust test origin (`examples/bench_upstream.rs`), then sends browser-shaped HTTP/1.1 keep-alive requests over 16 persistent connections to a 2 KB HTML page and a 64 KB HTML page. It also measures a route-table instance with 1,000 extra patterns, a safe-default `/.env` 404 pass, a sequential latency pass, and a pass with a 250 ms tarpit configured; it reads CPU time and RSS from `/proc`, prints JSON, and fails if a budget in `scripts/bench.py` regresses.
 
 The results below were measured on the earlier pre-port branch in this shared 4-vCPU Linux workspace. They are kept for reference; rerun `make bench` on your target host to refresh them, since absolute values vary with machine load and shared CPU contention.
 
@@ -168,7 +164,7 @@ The results below were measured on the earlier pre-port branch in this shared 4-
 | 16 connections, 2 KB page, 1,000 extra route patterns | 22,672 rps | 14,154 rps, p95 2.475 ms, p99 3.931 ms | 62.4% of direct throughput; 132.5 µs CPU per request; +0.124 ms sequential p50 |
 | 16 connections, safe-default `GET /.env` 404 | 22,667 rps | 14,855 rps, p95 2.231 ms, p99 3.813 ms | 65.5% of direct throughput; 121.0 µs CPU per request; +0.107 ms sequential p50 |
 
-Added latency figures are the run's direct-through differences. The optional-switches pass enables `LESHY_BREADCRUMBS`, `LESHY_INJECT_LINKS`, `LESHY_TARPIT_MS=250`, `LESHY_DISRUPTION` and `LESHY_SHADOW_WRITES` for an ordinary browser request; it does not add an artificial delay to the real route. The route-table pass starts with 1,002 configured patterns and requests `/assets/module-999/asset.js` through the 1,000-pattern `/assets` bucket, so route-table lookup is exercised on every request. The safe-default pass proxies an upstream 404 for `/.env`, checks that the response carries the honeypot `Link` header and the original 404 body, and verifies that no fake file is served. That earlier run measured 1.4 MB startup RSS, 3.7 MB startup RSS with the route table loaded, about 7.7 MB steady RSS after the 16-connection runs, 9.1 MB peak RSS, 0 KB repeat RSS growth, and a 1,776,584 byte stripped GNU release binary. The budgets are enforced by `scripts/bench.py`; a rerun after a port or dependency change is required before treating the figures as current.
+Added latency figures are the run's direct-through differences. The tarpit pass sets `LESHY_TARPIT_MS=250` for an ordinary browser request; it does not add an artificial delay to the real route, and the other deception features are always on in every pass. The route-table pass starts with 1,002 configured patterns and requests `/assets/module-999/asset.js` through the 1,000-pattern `/assets` bucket, so route-table lookup is exercised on every request. The safe-default pass proxies an upstream 404 for `/.env`, checks that the response carries the honeypot `Link` header and the original 404 body, and verifies that no fake file is served. That earlier run measured 1.4 MB startup RSS, 3.7 MB startup RSS with the route table loaded, about 7.7 MB steady RSS after the 16-connection runs, 9.1 MB peak RSS, 0 KB repeat RSS growth, and a 1,776,584 byte stripped GNU release binary. The budgets are enforced by `scripts/bench.py`; a rerun after a port or dependency change is required before treating the figures as current.
 Reproduce the benchmark with `make bench` (or `./scripts/bench.sh`); `./scripts/measure.sh` remains the smaller single-connection check. Full methodology and budget notes are in [`docs/measurements.md`](docs/measurements.md).
 
 ## Development and verification
@@ -182,7 +178,7 @@ python3 scripts/agent-run.py
 ./scripts/measure.sh
 ```
 
-`make scenarios` builds the release binary and runs 378 individually named deterministic scenarios against local upstream fixtures and intentionally broken leshy instances, with `python3 scripts/scenarios.py --list` printing the catalog. `scripts/verify.sh` runs the release binary between a local upstream and curl for each strategy on and off, including configured route ownership, a private OpenAPI source on a separate port, dynamic 404/200/404 behavior and upstream-first traps. Rules for people and agents are in [`AGENTS.md`](AGENTS.md).
+`make scenarios` builds the release binary and runs 376 individually named deterministic scenarios against local upstream fixtures and intentionally broken leshy instances, with `python3 scripts/scenarios.py --list` printing the catalog. `scripts/verify.sh` runs the release binary between a local upstream and curl for each always-on strategy, including configured route ownership, a private OpenAPI source on a separate port, dynamic 404/200/404 behavior and upstream-first traps. Rules for people and agents are in [`AGENTS.md`](AGENTS.md).
 
 ## Inspired by
 

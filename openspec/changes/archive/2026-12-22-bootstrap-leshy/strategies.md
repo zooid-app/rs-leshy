@@ -73,9 +73,9 @@ Every strategy found in the references, and where it went. Sources: C = Chicane,
 | Generated JPEG and QR images | I | Footprint, and they target content scrapers |
 | Cross customer threat sharing and trained classifiers | L | Third party network and models |
 | Admin API, mutations and authenticated dashboard | C, N, S | Admin API stays out; the only UI is the read-only unauthenticated dashboard on its own listener |
-| Tarbomb, file flood and memory bomb archives | P | Damage the visitor's machine; decompression bombs and filling disk or memory are forbidden |
-| Executable git hook that sleeps, allocates or calls back | P | Runs code on the visitor's machine and attacks the other side |
-| Code in a package install | P | Runs on the visitor's machine; the stall happens in the proxy instead |
+| Tarbomb, file flood and memory bomb archives | P | `killing-traps` capability, on by default, bodies served only to automated clients on unusual paths |
+| Executable git hook that sleeps or allocates | P | `killing-traps` capability, served only to automated clients on unusual paths; no callback |
+| Code in a package install | P | The registry still stalls without code; the hooked repository archive ships an install script for automated clients in `killing-traps` |
 | Bait that tells an agent to kill its workers or take other actions | C | Could damage the reader's systems |
 | Making the attacker's machine run code or connect back | M, P | Attacks the other side |
 | Response timing to tell agents from people | H | Weak on its own; cadence only labels |

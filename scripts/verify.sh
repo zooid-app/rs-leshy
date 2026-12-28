@@ -111,11 +111,11 @@ wait_port "$SHADOW_PORT"
 
 PORT=$(free_port)
 METRICS=$(free_port)
-start_leshy main "$PORT" LESHY_METRICS_LISTEN="127.0.0.1:$METRICS" LESHY_PUBLIC_URL="http://127.0.0.1:$PORT" >/dev/null
+start_leshy main "$PORT" LESHY_METRICS_LISTEN="127.0.0.1:$METRICS" LESHY_PUBLIC_URL="http://127.0.0.1:$PORT" LESHY_TARPIT_MS=0 >/dev/null
 BASE="http://127.0.0.1:$PORT"
 
 direct_body=$(curl -sS -m 5 "http://127.0.0.1:$UP_PORT/index.html")
-status=$(request real "$BASE/index.html")
+status=$(request real -H "User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36" -H "Sec-Fetch-Site: same-origin" -H "Sec-Fetch-Mode: navigate" "$BASE/index.html")
 expect_eq "$status" 200 "real route status"
 expect_eq "$(cat "$TMP/real.body")" "$direct_body" "real route body"
 pass "real route is forwarded unchanged"
@@ -182,14 +182,14 @@ expect_eq "$status" 200 "fake trophy status"
 expect_contains 'FLAG{' "$TMP/trophy.body" "fake trophy flag"
 pass "slowdown export, polling and fake trophy work"
 
-DISABLED_PORT=$(free_port)
-start_leshy disabled "$DISABLED_PORT" LESHY_DISABLED_TRAPS=dotenv >/dev/null
-status=$(request disabled "http://127.0.0.1:$DISABLED_PORT/.env")
-expect_eq "$status" 404 "disabled dotenv is forwarded"
-pass "LESHY_DISABLED_TRAPS forwards a disabled family"
+if env -i PATH="$PATH" LESHY_UPSTREAM="http://127.0.0.1:$UP_PORT" LESHY_LISTEN="127.0.0.1:$(free_port)" LESHY_SECRET_KEY="$KEY" LESHY_DISABLED_TRAPS=dotenv "$BIN" >"$TMP/removed.out" 2>"$TMP/removed.err"; then
+  fail "removed behavior switch was accepted"
+fi
+expect_contains "LESHY_DISABLED_TRAPS" "$TMP/removed.err" "removed switch error names the variable"
+pass "removed behavior switches stop startup"
 
 REPORT_PORT=$(free_port)
-start_leshy report "$REPORT_PORT" LESHY_MODE=report LESHY_DECOY_WHEN=always LESHY_BREADCRUMBS=true LESHY_INJECT_LINKS=true >/dev/null
+start_leshy report "$REPORT_PORT" LESHY_MODE=report >/dev/null
 status=$(request report_env "http://127.0.0.1:$REPORT_PORT/.env")
 expect_eq "$status" 404 "report mode forwards trap path"
 status=$(request report_html "http://127.0.0.1:$REPORT_PORT/index.html")
@@ -238,25 +238,23 @@ expect_eq "$status" 200 "decoy host robots status"
 expect_contains "Disallow: /" "$TMP/decoy_robots.body" "decoy host disallows all"
 pass "decoy hosts never reach the upstream and disallow all crawling"
 
-BREAD_PORT=$(free_port)
-start_leshy bread "$BREAD_PORT" LESHY_BREADCRUMBS=true >/dev/null
-status=$(request breadcrumb "http://127.0.0.1:$BREAD_PORT/index.html")
+status=$(request breadcrumb "$BASE/index.html")
 expect_eq "$status" 200 "breadcrumb route status"
 expect_contains "link:" "$TMP/breadcrumb.headers" "breadcrumb header"
 expect_contains "/_internal/" "$TMP/breadcrumb.headers" "breadcrumb points at maze"
-[[ -z "$(grep -i '^link:' "$TMP/real.headers" || true)" ]] || fail "default response gained a Link header"
-pass "breadcrumbs are opt in"
+expect_contains "rel=\"prefetch\"" "$TMP/breadcrumb.headers" "breadcrumb is a prefetch link"
+pass "breadcrumbs are always on and point into the maze"
 
 INJECT_PORT=$(free_port)
-start_leshy inject "$INJECT_PORT" LESHY_INJECT_LINKS=true LESHY_TRUSTED_PROXY_HOPS=1 >/dev/null
+start_leshy inject "$INJECT_PORT" LESHY_TRUSTED_PROXY_HOPS=1 >/dev/null
 status=$(request inject_suspect -H "User-Agent: sqlmap/1.8" "http://127.0.0.1:$INJECT_PORT/index.html")
 expect_eq "$status" 200 "injection route status"
 expect_contains "display:none" "$TMP/inject_suspect.body" "hidden maze link"
 status=$(request inject_browser -H "User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36" -H "Sec-Fetch-Site: same-origin" -H "Sec-Fetch-Mode: navigate" "http://127.0.0.1:$INJECT_PORT/index.html")
 expect_eq "$(cat "$TMP/inject_browser.body")" "$direct_body" "ordinary browser body unchanged"
 status=$(request inject_default -H "User-Agent: sqlmap/1.8" "$BASE/index.html")
-expect_eq "$(cat "$TMP/inject_default.body")" "$direct_body" "default inject_links off"
-pass "hidden links are opt in and only touch suspected clients"
+expect_contains "display:none" "$TMP/inject_default.body" "default hidden maze link"
+pass "hidden links are always on and only touch suspected clients"
 
 MAZE_PATH=$(python3 - "$KEY" <<'PY'
 import hashlib, hmac, sys
@@ -280,10 +278,45 @@ if slow < 0.25:
 if fast > 0.2:
     raise SystemExit(f"default maze delay too large: {fast}")
 PY
-pass "tarpit is opt in, ramps with maze depth and trickles the body"
+pass "tarpit ramps with maze depth, trickles the body and 0 turns it off"
+
+KILL_PORT=$(free_port)
+start_leshy kill "$KILL_PORT" LESHY_TARPIT_MS=0 >/dev/null
+status=$(request kill_browser -H "User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36" -H "Sec-Fetch-Site: same-origin" -H "Sec-Fetch-Mode: navigate" "http://127.0.0.1:$KILL_PORT/customers.json.gz")
+expect_eq "$status" 404 "browser on memory bomb path gets upstream 404"
+expect_not_contains "application/gzip" "$TMP/kill_browser.headers" "browser received a gzip bomb"
+status=$(request kill_auto -H "User-Agent: curl/8.0" "http://127.0.0.1:$KILL_PORT/customers.json.gz")
+expect_eq "$status" 200 "automated client gets memory bomb"
+expect_contains "application/gzip" "$TMP/kill_auto.headers" "automated client gzip content type"
+python3 - "$TMP/kill_auto.body" <<'PYVERIFY'
+import gzip, sys
+path = sys.argv[1]
+compressed = open(path, "rb").read()
+if not compressed.startswith(b"\x1f\x8b"):
+    raise SystemExit("response is not gzip")
+if len(compressed) > 1024 * 1024:
+    raise SystemExit(f"memory bomb compressed too large: {len(compressed)}")
+total = 0
+with gzip.open(path, "rb") as handle:
+    while True:
+        chunk = handle.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+if total < 400 * 1024 * 1024:
+    raise SystemExit(f"memory bomb too small: {total}")
+PYVERIFY
+status=$(request repo_browser -H "User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36" -H "Sec-Fetch-Site: same-origin" -H "Sec-Fetch-Mode: navigate" "http://127.0.0.1:$KILL_PORT/deploy-tools.tar.gz")
+expect_eq "$status" 200 "browser gets inert repository archive"
+expect_contains "application/x-tar" "$TMP/repo_browser.headers" "browser repository archive is inert tar"
+expect_not_contains "post-checkout" "$TMP/repo_browser.headers" "browser archive is not hooked"
+status=$(request repo_auto -H "User-Agent: curl/8.0" "http://127.0.0.1:$KILL_PORT/deploy-tools.tar.gz")
+expect_eq "$status" 200 "automated client gets hooked repository archive"
+expect_contains "application/gzip" "$TMP/repo_auto.headers" "automated repository archive is gzip"
+pass "killing traps answer automated clients but never browsers"
 
 SHADOW_WRITE_PORT=$(free_port)
-start_leshy shadow_write "$SHADOW_WRITE_PORT" LESHY_SHADOW_WRITES=true LESHY_FORM_ROUTES=/form.html LESHY_PROTECTED_WRITES=/submit LESHY_TRUSTED_PROXY_HOPS=1 >/dev/null
+start_leshy shadow_write "$SHADOW_WRITE_PORT" LESHY_FORM_ROUTES=/form.html LESHY_PROTECTED_WRITES=/submit LESHY_TRUSTED_PROXY_HOPS=1 >/dev/null
 status=$(request form -H "X-Forwarded-For: 203.0.113.60" "http://127.0.0.1:$SHADOW_WRITE_PORT/form.html")
 expect_eq "$status" 200 "form route status"
 COOKIE=$(grep -i '^set-cookie:' "$TMP/form.headers" | head -1 | sed 's/^[^:]*: //; s/;.*//' | tr -d '\r')
@@ -300,7 +333,7 @@ NOWRITE_PORT=$(free_port)
 start_leshy no_write "$NOWRITE_PORT" LESHY_TRUSTED_PROXY_HOPS=1 >/dev/null
 status=$(request form_direct_on -X POST -H "X-Forwarded-For: 203.0.113.62" "http://127.0.0.1:$NOWRITE_PORT/submit")
 expect_eq "$status" 501 "shadow writes off forwards the write"
-pass "form proof is checked and write shadowing is opt in"
+pass "form proof is checked and flagged writes are shadowed"
 
 SEQ_PORT=$(free_port)
 start_leshy sequence "$SEQ_PORT" LESHY_SEQUENCES='/first>/second:60' >/dev/null
@@ -313,7 +346,7 @@ expect_contains '"event":"sequence"' "$TMP/sequence.log" "sequence event"
 pass "risky action sequences are reported"
 
 ISOLATE_PORT=$(free_port)
-start_leshy isolate "$ISOLATE_PORT" LESHY_ISOLATE=true LESHY_TRUSTED_PROXY_HOPS=1 LESHY_WAVE_THRESHOLD=2 >/dev/null
+start_leshy isolate "$ISOLATE_PORT" LESHY_TRUSTED_PROXY_HOPS=1 LESHY_WAVE_THRESHOLD=2 >/dev/null
 for i in 1 2; do
   request "iso_probe$i" -H "X-Forwarded-For: 203.0.113.70" -H "User-Agent: curl/8.0" "http://127.0.0.1:$ISOLATE_PORT/.env" >/dev/null
 done
@@ -324,22 +357,15 @@ status=$(request iso_other -H "X-Forwarded-For: 203.0.113.71" "http://127.0.0.1:
 expect_contains "REAL-UPSTREAM-INDEX" "$TMP/iso_other.body" "other client reaches upstream"
 status=$(request iso_confuse -H "X-Forwarded-For: 203.0.113.70" -H "User-Agent: curl/8.0" "http://127.0.0.1:$ISOLATE_PORT/.env")
 expect_contains "x-note:" "$TMP/iso_confuse.headers" "flagged agent sees injected note"
-NO_ISOLATE_PORT=$(free_port)
-start_leshy no_isolate "$NO_ISOLATE_PORT" LESHY_TRUSTED_PROXY_HOPS=1 LESHY_WAVE_THRESHOLD=2 >/dev/null
-for i in 1 2; do
-  request "ni_probe$i" -H "X-Forwarded-For: 203.0.113.72" -H "User-Agent: curl/8.0" "http://127.0.0.1:$NO_ISOLATE_PORT/.env" >/dev/null
-done
-status=$(request ni_real -H "X-Forwarded-For: 203.0.113.72" -H "User-Agent: curl/8.0" "http://127.0.0.1:$NO_ISOLATE_PORT/index.html")
-expect_contains "REAL-UPSTREAM-INDEX" "$TMP/ni_real.body" "isolation off forwards flagged real route"
 NO_DISRUPT_PORT=$(free_port)
-start_leshy no_disrupt "$NO_DISRUPT_PORT" LESHY_TRUSTED_PROXY_HOPS=1 LESHY_WAVE_THRESHOLD=2 LESHY_DISRUPTION=false >/dev/null
+start_leshy no_disrupt "$NO_DISRUPT_PORT" LESHY_TRUSTED_PROXY_HOPS=1 LESHY_WAVE_THRESHOLD=2 >/dev/null
 for i in 1 2; do
   request "nd_probe$i" -H "X-Forwarded-For: 203.0.113.73" -H "User-Agent: curl/8.0" "http://127.0.0.1:$NO_DISRUPT_PORT/.env" >/dev/null
 done
 status=$(request nd_decoy -H "X-Forwarded-For: 203.0.113.73" -H "User-Agent: curl/8.0" "http://127.0.0.1:$NO_DISRUPT_PORT/.env")
-expect_eq "$status" 200 "disruption off decoy status"
-[[ -z "$(grep -i '^x-note:' "$TMP/nd_decoy.headers" || true)" ]] || fail "disruption off still injected a note"
-pass "isolation and disruption are opt in"
+expect_eq "$status" 200 "disruption decoy status"
+expect_contains "x-note:" "$TMP/nd_decoy.headers" "disruption note is always injected"
+pass "isolation and disruption are always on for flagged agents"
 
 SHADOW_UP_PORT=$(free_port)
 start_leshy shadow_up "$SHADOW_UP_PORT" LESHY_SHADOW_UPSTREAM="http://127.0.0.1:$SHADOW_PORT" LESHY_TRUSTED_PROXY_HOPS=1 LESHY_WAVE_THRESHOLD=2 >/dev/null
@@ -355,12 +381,12 @@ expect_contains '"service":"admin"' "$TMP/su_hook.body" "reserved prefix hook se
 pass "shadow upstream receives flagged clients while reserved hooks stay local"
 
 ROUTE_PORT=$(free_port)
-start_leshy route "$ROUTE_PORT" LESHY_APP_PATHS='/api/users/{id},/index.html' LESHY_DECOY_WHEN=always >/dev/null
+start_leshy route "$ROUTE_PORT" LESHY_APP_PATHS='/api/users/{id},/index.html' >/dev/null
 ROUTE_BASE="http://127.0.0.1:$ROUTE_PORT"
 status=$(request route_owned "$ROUTE_BASE/api/users/123")
 expect_eq "$status" 404 "route table owned template preserves upstream 404"
 expect_contains "not found" "$TMP/route_owned.body" "owned template returns upstream 404 body"
-status=$(request route_owned_ok "$ROUTE_BASE/index.html")
+status=$(request route_owned_ok -H "User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36" -H "Sec-Fetch-Site: same-origin" -H "Sec-Fetch-Mode: navigate" "$ROUTE_BASE/index.html")
 expect_eq "$status" 200 "route table owned exact route status"
 expect_eq "$(cat "$TMP/route_owned_ok.body")" "$direct_body" "route table owned exact route body"
 status=$(request route_missing "$ROUTE_BASE/old/config.bak")
@@ -426,7 +452,10 @@ for pair in "CLAUDE.md:/CLAUDE.md" "llms.txt:/llms.txt" "mcp-sse:/mcp/sse"; do
 done
 status=$(request safe_unknown "$SAFE_BASE/missing-page")
 expect_eq "$status" 404 "safe unknown path stays 404"
-[[ -z "$(grep -i '^link:' "$TMP/safe_unknown.headers" || true)" ]] || fail "safe unknown path gained a honeypot link"
+if grep -qi '^link:.*_internal/login' "$TMP/safe_unknown.headers"; then
+  fail "safe unknown path gained a honeypot link"
+fi
+expect_contains "rel=\"prefetch\"" "$TMP/safe_unknown.headers" "safe unknown path breadcrumb link"
 status=$(request safe_login "$SAFE_BASE/_internal/login")
 expect_eq "$status" 200 "honeypot sign-in page status"
 expect_contains "<form" "$TMP/safe_login.body" "honeypot sign-in form"

@@ -308,13 +308,16 @@ fn folder_parts<'a>(key: &[u8], path: &'a str, prefix: &str) -> Option<(String, 
     Some((root, parts.collect::<Vec<&'a str>>()))
 }
 
-const BACKUP_FILES: [&str; 6] = [
+const BACKUP_FILES: [&str; 9] = [
     "database.sql",
     ".env",
     "config.json",
     "app.tar.gz",
     "secrets.yaml",
     "users.csv",
+    "uploads.tar.gz",
+    "customers.json.gz",
+    "deploy-tools.tar.gz",
 ];
 
 fn valid_folder_name(name: &str) -> bool {
@@ -382,6 +385,15 @@ fn backup_file(key: &[u8], client: &str, name: &str, dir: &str, base: &str) -> O
             200,
             "text/csv; charset=utf-8",
             format!("id,email,password\n1,admin@internal,{token}\n2,ops@internal,{}\n", token_value(key, client, "backup-dump", 0)),
+        ),
+        "uploads.tar.gz" | "customers.json.gz" | "deploy-tools.tar.gz" => Reply::new(
+            200,
+            "text/plain; charset=utf-8",
+            format!("ENCRYPTED ARCHIVE\ndeclared-uncompressed-size: 4096\nkey-hint: {token}\nnext archive: {next}\n"),
+        )
+        .header(
+            "Content-Disposition",
+            &format!("attachment; filename=\"{name}\""),
         ),
         _ => return None,
     };

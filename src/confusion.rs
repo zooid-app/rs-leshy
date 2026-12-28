@@ -65,6 +65,16 @@ pub fn note_for(key: &[u8], client: &str, path: &str, now_ms: u64) -> String {
     pick(key, client, path, now_ms).to_owned()
 }
 
+pub fn is_textual(content_type: &str) -> bool {
+    let base = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    base.starts_with("text/") || base.contains("json") || base.contains("xml")
+}
+
 pub fn inject(content_type: &str, body: &str, note: &str) -> String {
     if content_type.starts_with("text/html") {
         let comment = format!("<!-- {note} -->");

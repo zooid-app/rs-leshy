@@ -31,7 +31,7 @@ Assume every byte from a client is hostile, and that nobody will patch this bina
 - No real company names, people or credentials. Host names are generated under `.internal` with a random part; never `.invalid` or `.example`, which give the decoy away.
 - Nothing readable inside a fake secret: no time, address or counter.
 - Always `Cache-Control: no-store`.
-- Never a payload that runs code on, or damages, the visitor's machine.
+- Never a payload that runs code on, or damages, the visitor's machine, except the killing trap families in `killing-traps`: keep those static, bounded, on unusual paths and served only to automated clients, never to a detected browser.
 
 ## Dashboard
 

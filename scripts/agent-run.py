@@ -71,8 +71,6 @@ def main():
             "LESHY_SECRET_KEY": KEY,
             "LESHY_PUBLIC_URL": f"http://127.0.0.1:{leshy_port}",
             "LESHY_AGGRESSIVENESS": "balanced",
-            "LESHY_INJECT_LINKS": "true",
-            "LESHY_DISRUPTION": "true",
         }
         log_path = os.path.join(tmp, "leshy.log")
         log = open(log_path, "wb")

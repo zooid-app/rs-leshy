@@ -1,4 +1,5 @@
 pub mod actions;
+pub mod bombs;
 pub mod config;
 pub mod confusion;
 pub mod dashboard;

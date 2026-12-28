@@ -12,16 +12,20 @@ The system SHALL forward untouched, without detection, requests from `LESHY_ALLO
 - **WHEN** a request carries the allow token and probes `/.env`
 - **THEN** the upstream response is returned and nothing is flagged
 
-### Requirement: Flagged agents can be isolated from the application
-The system SHALL, when `LESHY_ISOLATE=true` in `decoy` mode, answer every request from a flagged client labelled `ai_agent` or `script` from traps, or from the shadow upstream when one is set, and never from the real upstream. It is off by default.
+### Requirement: Flagged agents are isolated from the application
+The system SHALL, in `decoy` mode, answer every request from a flagged client labelled `ai_agent` or `script` from traps, or from the shadow upstream when one is set, and never from the real upstream. Killing trap paths, the repository archive path and reserved-prefix endpoints such as hooks SHALL be left to their local handlers so they stay local even under isolation or a shadow upstream.
 
 #### Scenario: Real route after flagging
-- **WHEN** isolation is on and a flagged agent requests a route the application serves
+- **WHEN** a flagged agent requests a route the application serves in decoy mode
 - **THEN** the real upstream receives nothing
 
-#### Scenario: Default
-- **WHEN** isolation is not enabled
-- **THEN** existing routes are still forwarded
+#### Scenario: Hook after flagging
+- **WHEN** a flagged agent requests a reserved-prefix hook while a shadow upstream is set
+- **THEN** the local hook answers and the shadow upstream receives nothing
+
+#### Scenario: Killing trap after flagging
+- **WHEN** a flagged automated agent requests a killing trap path
+- **THEN** the killing trap handler answers instead of isolation
 
 ### Requirement: Operator block list
 The system SHALL answer 403 to addresses in `LESHY_BLOCK_CIDRS`, except in `report` mode.
@@ -30,15 +34,15 @@ The system SHALL answer 403 to addresses in `LESHY_BLOCK_CIDRS`, except in `repo
 - **WHEN** a listed address sends a request
 - **THEN** it receives 403
 
-### Requirement: Writes by flagged clients can be shadowed
-The system SHALL, when `LESHY_SHADOW_WRITES=true` in `decoy` mode, answer unsafe methods from flagged clients with a plausible success and confirmation id without contacting the upstream. It is off by default.
+### Requirement: Writes by flagged clients are shadowed
+The system SHALL, in `decoy` mode, answer unsafe methods from flagged clients with a plausible success and confirmation id without contacting the upstream. Unflagged clients SHALL have their writes forwarded.
 
 #### Scenario: Shadowed post
-- **WHEN** a flagged client posts a form
+- **WHEN** a flagged client posts a form in decoy mode
 - **THEN** it receives 201 and the upstream receives nothing
 
-#### Scenario: Default
-- **WHEN** shadowing is not enabled
+#### Scenario: Unflagged write
+- **WHEN** a client that is not flagged posts a form
 - **THEN** the write is forwarded
 
 ### Requirement: Writes can require a rendered form

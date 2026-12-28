@@ -656,6 +656,7 @@ class Leshy:
             "LESHY_REQUEST_TIMEOUT_MS": "500",
             "LESHY_HEADER_TIMEOUT_MS": "300",
             "LESHY_IDLE_TIMEOUT_MS": "600",
+            "LESHY_TARPIT_MS": "0",
         }
         if extra_base:
             base.update(extra_base)
@@ -746,7 +747,7 @@ def register_config_scenarios():
         ("bad inject links", {"LESHY_INJECT_LINKS": "maybe"}, "LESHY_INJECT_LINKS"),
         ("bad disruption", {"LESHY_DISRUPTION": "maybe"}, "LESHY_DISRUPTION"),
         ("bad isolate", {"LESHY_ISOLATE": "maybe"}, "LESHY_ISOLATE"),
-        ("bad tarpit", {"LESHY_TARPIT_MS": "0"}, "LESHY_TARPIT_MS"),
+        ("bad tarpit", {"LESHY_TARPIT_MS": "-1"}, "LESHY_TARPIT_MS"),
         ("bad app paths open brace", {"LESHY_APP_PATHS": "/bad/{"}, "LESHY_APP_PATHS"),
         ("bad app paths whitespace", {"LESHY_APP_PATHS": "/bad path"}, "LESHY_APP_PATHS"),
         ("bad openapi url", {"LESHY_OPENAPI_URL": "https://x/openapi.json"}, "LESHY_OPENAPI_URL"),
@@ -910,9 +911,9 @@ def register_real_traffic_scenarios():
         need(r.status == 200 and r.text() == "real-ok", f"real body {r.status} {r.text()!r}")
         need(r.header("x-upstream-label") == "main", "upstream label missing")
         need(r.header("set-cookie") is None, "real response gained cookie")
-        need(r.header("link") is None, "real response gained link")
+        need("rel=\"prefetch\"" in (r.header("link") or ""), "real response lost breadcrumb link")
 
-    add("ordinary real response keeps status body and headers with no deception mutation", real_body)
+    add("ordinary real response keeps status body and headers with a breadcrumb link", real_body)
 
     def html_exact():
         expected = b"<!doctype html><html><head><title>app</title></head><body><p>hello</p></body></html>"
@@ -928,9 +929,9 @@ def register_real_traffic_scenarios():
         expected = b"<!doctype html><html><head><title>app</title></head><body><p>hello</p></body></html>"
         r = F["default"].req(path="/html", headers=[("user-agent", "Mozilla/5.0")])
         need(r.status == 200 and r.body == expected, "unflagged HTML changed")
-        need(r.header("link") is None, "unflagged HTML gained link")
+        need("rel=\"prefetch\"" in (r.header("link") or ""), "unflagged HTML lost breadcrumb link")
 
-    add("unflagged browser HTML has no injected links or comments", html_unflagged_script)
+    add("unflagged browser HTML stays byte-for-byte unchanged", html_unflagged_script)
 
     def gzip_exact():
         expected = b"\x1f\x8b\x08\x00fakegzipbytes"
@@ -998,7 +999,7 @@ def register_real_traffic_scenarios():
     def trap_real_env():
         r = F["default"].req(path="/.env", headers=[("x-test-real", "1")])
         need(r.status == 200 and b"upstream-404" not in r.body, "safe probe upstream 200 overridden")
-        need(r.header("link") is None, "safe probe 200 gained honeypot link")
+        need("/_internal/login" not in (r.header("link") or ""), "safe probe 200 gained honeypot link")
 
     add("safe probe returning upstream 200 keeps upstream response", trap_real_env)
 
@@ -1088,16 +1089,16 @@ def register_real_traffic_scenarios():
     def default_no_link_unknown():
         r = F["default"].req(path="/missing")
         need(r.status == 404 and r.text() == "upstream-404", "unknown safe path")
-        need(r.header("link") is None, "unknown safe path gained link")
+        need("/_internal/login" not in (r.header("link") or ""), "unknown safe path gained honeypot link")
 
-    add("safe default does not link unknown paths", default_no_link_unknown)
+    add("safe default does not add a honeypot link on unknown paths", default_no_link_unknown)
 
     def default_real_404():
         r = F["default"].req(path="/real-404")
         need(r.status == 404 and r.text() == "upstream-404", "real 404")
-        need(r.header("link") is None, "real 404 gained link")
+        need("rel=\"prefetch\"" in (r.header("link") or ""), "real 404 lost breadcrumb link")
 
-    add("safe default preserves ordinary upstream 404 without link", default_real_404)
+    add("safe default preserves ordinary upstream 404 with a breadcrumb link", default_real_404)
 
     def default_no_cookie():
         r = F["default"].req(path="/echo")
@@ -1399,38 +1400,33 @@ def register_safe_probe_scenarios():
 
     def safe_unknown():
         r = F["default"].req(path="/definitely-missing")
-        need(r.status == 404 and r.header("link") is None, "unknown safe path link")
+        need(r.status == 404 and "rel=\"prefetch\"" in (r.header("link") or ""), "unknown safe path link")
+        need("/_internal/login" not in (r.header("link") or ""), "unknown safe path got honeypot link")
 
     add("safe default unknown path has no honeypot link", safe_unknown)
 
     def safe_owned():
         r = F["owned"].req(path="/.env")
         need(r.status == 404 and r.text() == "upstream-404", "owned env changed")
-        need(r.header("link") is None, "owned env gained link")
+        need("rel=\"prefetch\"" in (r.header("link") or ""), "owned env lost breadcrumb")
+        need("/_internal/login" not in (r.header("link") or ""), "owned env gained honeypot link")
 
-    add("route-table owned safe probe preserves upstream 404 without link", safe_owned)
+    add("route-table owned safe probe preserves upstream 404 without honeypot link", safe_owned)
 
     def safe_owned_agent():
         r = F["owned"].req(path="/CLAUDE.md")
         need(r.status == 404 and r.text() == "upstream-404", "owned agent file changed")
-        need(r.header("link") is None, "owned agent file gained link")
+        need("rel=\"prefetch\"" in (r.header("link") or ""), "owned agent lost breadcrumb")
+        need("/_internal/login" not in (r.header("link") or ""), "owned agent gained honeypot link")
 
-    add("route-table owned agent probe preserves upstream 404 without link", safe_owned_agent)
+    add("route-table owned agent probe preserves upstream 404 without honeypot link", safe_owned_agent)
 
-    def safe_disabled():
-        for path in ["/.env", "/CLAUDE.md", "/llms.txt", "/mcp/sse", "/_internal/login"]:
-            r = F["disabled"].req(path=path)
-            need(r.status == 404 and r.text() == "upstream-404", f"disabled {path}: {r.status} {r.text()!r}")
-            need(r.header("link") is None, f"disabled {path}: gained link")
-        return None
+    def safe_other_trap():
+        r = F["default"].req(path="/backup.sql")
+        need(r.status == 404 and r.text() == "upstream-404", f"safe other trap {r.status} {r.text()!r}")
+        need("/_internal/login" not in (r.header("link") or ""), "safe other trap gained honeypot link")
 
-    add("disabled traps forward without decoys or honeypot links", safe_disabled)
-
-    def safe_disabled_enabled_still():
-        r = F["disabled"].req(path="/backup.sql")
-        need(r.status != 404 and "upstream-404" not in r.text(), f"enabled trap {r.status}")
-
-    add("disabled trap list leaves other families active", safe_disabled_enabled_still)
+    add("safe default leaves non-probe trap paths to the upstream", safe_other_trap)
 
 
 def register_balanced_scenarios():
@@ -1518,12 +1514,6 @@ def register_balanced_scenarios():
 
     add("balanced mode leaves ordinary unknown 404s alone", balanced_unknown)
 
-    def disabled_enabled():
-        r = F["disabled"].req(path="/backup.sql")
-        need(r.status == 200 or r.status != 404, "backup decoy disabled unexpectedly")
-
-    add("disabled lists only the selected families", disabled_enabled)
-
     def owned_template_404():
         r = F["owned"].req(path="/owned/123")
         need(r.status == 404 and r.text() == "upstream-404", f"owned template {r.status}")
@@ -1544,7 +1534,12 @@ def register_balanced_scenarios():
 
     def owned_mcp():
         r = F["owned"].req(path="/mcp/sse")
-        need(r.status == 404 and r.text() == "upstream-404" and r.header("link") is None, "owned mcp")
+        need(
+            r.status == 404
+            and r.text() == "upstream-404"
+            and "/_internal/login" not in (r.header("link") or ""),
+            "owned mcp",
+        )
 
     add("owned MCP path preserves upstream 404", owned_mcp)
 
@@ -1570,18 +1565,20 @@ def register_balanced_scenarios():
         r = F["owned"].req(path="/unowned-missing")
         need(r.status != 404 and "upstream-404" not in r.text(), f"owned unknown {r.status}")
 
-    add("decoy_when always turns unowned 404 into fallback decoy", owned_unknown_decoy)
+    add("route-table missing 404 becomes a fallback decoy", owned_unknown_decoy)
 
     def owned_real_200():
         r = F["owned"].req(path="/real")
         need(r.status == 200 and r.text() == "real-ok", "owned real 200")
 
-    add("owned real 200 stays untouched even with decoy_when always", owned_real_200)
+    add("owned real 200 stays untouched", owned_real_200)
 
     def openapi_owned():
         r = F["openapi"].req(path="/.env")
         need(
-            r.status == 404 and r.text() == "upstream-404" and r.header("link") is None,
+            r.status == 404
+            and r.text() == "upstream-404"
+            and "/_internal/login" not in (r.header("link") or ""),
             f"openapi owned trap path {r.status} {r.text()!r} {r.header('link')}",
         )
         r2 = F["openapi"].req(path="/owned-openapi/42")
@@ -1607,7 +1604,9 @@ def register_balanced_scenarios():
             for _ in range(5):
                 r = F["openapi"].req(path="/.env")
                 need(
-                    r.status == 404 and r.text() == "upstream-404" and r.header("link") is None,
+                    r.status == 404
+                    and r.text() == "upstream-404"
+                    and "/_internal/login" not in (r.header("link") or ""),
                     f"openapi kept {r.status} {r.text()!r}",
                 )
                 time.sleep(0.02)
@@ -1632,7 +1631,11 @@ def register_balanced_scenarios():
                 if F["openapi_up"].hit_count() <= baseline:
                     return False
                 r = F["openapi"].req(path="/backup.sql")
-                return r.status == 404 and r.text() == "upstream-404" and r.header("link") is None
+                return (
+                    r.status == 404
+                    and r.text() == "upstream-404"
+                    and "/_internal/login" not in (r.header("link") or "")
+                )
 
             need(poll_until(new_trap_route_owned), "new OpenAPI trap route did not become owned")
             r = F["openapi"].req(path="/new-owned/5")
@@ -2391,8 +2394,6 @@ def build_fixtures():
         F["up"].port,
         env={
             "LESHY_AGGRESSIVENESS": "balanced",
-            "LESHY_INJECT_LINKS": "true",
-            "LESHY_DISRUPTION": "true",
             "LESHY_TRUSTED_PROXY_HOPS": "1",
             "LESHY_WAVE_THRESHOLD": "50",
         },
@@ -2406,16 +2407,10 @@ def build_fixtures():
         env={
             "LESHY_MODE": "report",
             "LESHY_AGGRESSIVENESS": "balanced",
-            "LESHY_DECOY_WHEN": "always",
-            "LESHY_INJECT_LINKS": "true",
-            "LESHY_DISRUPTION": "true",
-            "LESHY_ISOLATE": "true",
-            "LESHY_SHADOW_WRITES": "true",
             "LESHY_PROTECTED_WRITES": "/submit",
             "LESHY_FORM_ROUTES": "/echo,/form-cookie",
             "LESHY_SEQUENCES": "/seq/a>/seq/b:60",
             "LESHY_TARPIT_MS": "100",
-            "LESHY_BREADCRUMBS": "true",
             "LESHY_TRUSTED_PROXY_HOPS": "1",
             "LESHY_WAVE_THRESHOLD": "2",
         },
@@ -2425,7 +2420,6 @@ def build_fixtures():
         F["up"].port,
         env={
             "LESHY_AGGRESSIVENESS": "balanced",
-            "LESHY_DECOY_WHEN": "always",
             "LESHY_APP_PATHS": "/owned/{id},/echo,/real,/real-404,/html,/status/*,/.env,/CLAUDE.md,/llms.txt,/mcp/sse,/api/export",
         },
     )
@@ -2475,17 +2469,12 @@ def build_fixtures():
         F["up"].port,
         env={
             "LESHY_AGGRESSIVENESS": "balanced",
-            "LESHY_INJECT_LINKS": "true",
-            "LESHY_DISRUPTION": "true",
-            "LESHY_ISOLATE": "true",
-            "LESHY_SHADOW_WRITES": "true",
             "LESHY_PROTECTED_WRITES": "/submit",
             "LESHY_FORM_ROUTES": "/echo,/form,/form-cookie",
             "LESHY_SEQUENCES": "/seq/a>/seq/b:60",
             "LESHY_TRUSTED_PROXY_HOPS": "1",
             "LESHY_WAVE_THRESHOLD": "2",
             "LESHY_TARPIT_MS": "100",
-            "LESHY_BREADCRUMBS": "true",
         },
     )
     F["shadow"] = Leshy(
@@ -2496,14 +2485,6 @@ def build_fixtures():
             "LESHY_SHADOW_UPSTREAM": f"http://127.0.0.1:{F['shadow_up'].port}",
             "LESHY_TRUSTED_PROXY_HOPS": "1",
             "LESHY_WAVE_THRESHOLD": "2",
-        },
-    )
-    F["disabled"] = Leshy(
-        "disabled",
-        F["up"].port,
-        env={
-            "LESHY_AGGRESSIVENESS": "balanced",
-            "LESHY_DISABLED_TRAPS": "dotenv,agent-config,discovery,mcp,honeypot,openapi",
         },
     )
     F["prefix"] = Leshy(
@@ -2546,9 +2527,11 @@ def build_fixtures():
     need(
         poll_until(
             lambda: (
-                (lambda r: r.status == 404 and r.text() == "upstream-404" and r.header("link") is None)(
-                    F["openapi"].req(path="/.env")
-                )
+                (
+                    lambda r: r.status == 404
+                    and r.text() == "upstream-404"
+                    and "/_internal/login" not in (r.header("link") or "")
+                )(F["openapi"].req(path="/.env"))
             )
         ),
         "OpenAPI initial route table did not load",

@@ -997,11 +997,6 @@ async fn report_mode_changes_nothing() {
         None,
         &[
             ("LESHY_MODE", "report"),
-            ("LESHY_DECOY_WHEN", "always"),
-            ("LESHY_INJECT_LINKS", "true"),
-            ("LESHY_BREADCRUMBS", "true"),
-            ("LESHY_ISOLATE", "true"),
-            ("LESHY_SHADOW_WRITES", "true"),
             ("LESHY_SHADOW_UPSTREAM", &shadow_url),
             ("LESHY_TARPIT_MS", "500"),
             ("LESHY_PROTECTED_WRITES", "/account/email"),
@@ -1122,10 +1117,6 @@ async fn response_actions_injection_and_decoy_hosts() {
         upstream,
         None,
         &[
-            ("LESHY_INJECT_LINKS", "true"),
-            ("LESHY_DISRUPTION", "true"),
-            ("LESHY_BREADCRUMBS", "true"),
-            ("LESHY_SHADOW_WRITES", "true"),
             ("LESHY_PROTECTED_WRITES", "/account/email,/account/payout"),
             ("LESHY_FORM_ROUTES", "/account/edit"),
             ("LESHY_SEQUENCES", "/account/email>/account/payout:60"),
@@ -1219,9 +1210,6 @@ async fn response_actions_forms_shadow_writes_sequences_and_confusion() {
         upstream,
         None,
         &[
-            ("LESHY_INJECT_LINKS", "true"),
-            ("LESHY_DISRUPTION", "true"),
-            ("LESHY_SHADOW_WRITES", "true"),
             ("LESHY_PROTECTED_WRITES", "/account/email,/account/payout"),
             ("LESHY_FORM_ROUTES", "/account/edit"),
             ("LESHY_SEQUENCES", "/account/email>/account/payout:60"),
@@ -1320,8 +1308,6 @@ async fn confusion_is_injected_for_flagged_agents() {
         upstream,
         None,
         &[
-            ("LESHY_INJECT_LINKS", "true"),
-            ("LESHY_DISRUPTION", "true"),
             ("LESHY_TRUSTED_PROXY_HOPS", "1"),
             ("LESHY_WAVE_THRESHOLD", "2"),
         ],
@@ -1375,7 +1361,6 @@ async fn isolation_blocks_real_upstream() {
         upstream,
         None,
         &[
-            ("LESHY_ISOLATE", "true"),
             ("LESHY_TRUSTED_PROXY_HOPS", "1"),
             ("LESHY_WAVE_THRESHOLD", "2"),
         ],
@@ -1839,7 +1824,11 @@ async fn minimal_config_defaults_are_safe() {
     let unknown = request(addr, "GET", "/missing", &[("x-upstream-status", "404")]).await;
     assert_eq!(unknown.status, 404);
     assert!(unknown.body.contains("GET /missing"));
-    assert!(unknown.header("link").is_none());
+    assert!(
+        unknown
+            .header("link")
+            .is_some_and(|value| value.contains("rel=\"prefetch\""))
+    );
 
     let openapi = request(
         addr,
@@ -1849,7 +1838,11 @@ async fn minimal_config_defaults_are_safe() {
     )
     .await;
     assert_eq!(openapi.status, 404);
-    assert!(openapi.header("link").is_none());
+    assert!(
+        openapi
+            .header("link")
+            .is_some_and(|value| value.contains("rel=\"prefetch\""))
+    );
 
     let robots = request(addr, "GET", "/robots.txt", &[("x-upstream-status", "404")]).await;
     assert_eq!(robots.status, 404);
@@ -1857,9 +1850,13 @@ async fn minimal_config_defaults_are_safe() {
 
     let suspect = request(addr, "GET", "/html", &[("user-agent", "sqlmap/1.8")]).await;
     assert_eq!(suspect.status, 200);
-    assert!(!suspect.body.contains("display:none"));
-    assert!(!suspect.body.contains("<!--"));
-    assert!(suspect.header("link").is_none());
+    assert!(suspect.body.contains("display:none"));
+    assert!(suspect.body.contains("<!-- maze:"));
+    assert!(
+        suspect
+            .header("link")
+            .is_some_and(|value| value.contains("rel=\"prefetch\""))
+    );
     assert!(suspect.elapsed < Duration::from_millis(500));
 
     let export = request(addr, "GET", "/api/export", &[("x-upstream-status", "404")]).await;
@@ -1942,7 +1939,11 @@ async fn safe_probes_keep_owned_routes_and_honeypot_detects_tokens() {
     let owned = request(addr, "GET", "/owned/.env", &[("x-upstream-status", "404")]).await;
     assert_eq!(owned.status, 404);
     assert!(owned.body.contains("GET /owned/.env"));
-    assert!(owned.header("link").is_none());
+    assert!(
+        owned
+            .header("link")
+            .is_some_and(|value| value.contains("rel=\"prefetch\""))
+    );
 
     let (_status, stdout, stderr) = leshy.stop().await;
     let logs = format!("{stdout}{stderr}");
@@ -2014,26 +2015,23 @@ async fn agent_traps_are_upstream_first_and_signal_protocol_hints() {
     assert!(logs.contains("ai_protocol"), "{logs}");
     assert!(logs.contains("ai_agent"), "{logs}");
 
-    let (upstream_disabled, _state) = start_upstream().await;
-    let disabled = Leshy::start(
-        upstream_disabled,
+    let (upstream_always_on, _state) = start_upstream().await;
+    let always_on = Leshy::start(
+        upstream_always_on,
         None,
-        &[
-            ("LESHY_AGGRESSIVENESS", "balanced"),
-            ("LESHY_DISABLED_TRAPS", "agent-config"),
-        ],
+        &[("LESHY_AGGRESSIVENESS", "balanced")],
     )
     .await;
-    let missing = request(
-        disabled.addr,
+    let trapped = request(
+        always_on.addr,
         "GET",
         "/CLAUDE.md",
         &[("x-upstream-status", "404")],
     )
     .await;
-    assert_eq!(missing.status, 404);
-    assert!(missing.body.contains("GET /CLAUDE.md"));
-    disabled.stop().await;
+    assert_eq!(trapped.status, 200);
+    assert!(trapped.body.contains("/_internal/admin"));
+    always_on.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2110,7 +2108,7 @@ async fn restart_keeps_secret_recognition_and_wrong_key_does_not() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn custom_prefix_public_url_and_disabled_traps() {
+async fn custom_prefix_public_url_and_trap_paths() {
     let (upstream, _state) = start_upstream().await;
     let leshy = Leshy::start(
         upstream,
@@ -2118,15 +2116,14 @@ async fn custom_prefix_public_url_and_disabled_traps() {
         &[
             ("LESHY_PREFIX", "/reserved"),
             ("LESHY_PUBLIC_URL", "http://public.example.test"),
-            ("LESHY_DISABLED_TRAPS", "dotenv,wordpress,fake-errors"),
         ],
     )
     .await;
     let addr = leshy.addr;
 
     let env = request(addr, "GET", "/.env", &[("x-upstream-status", "404")]).await;
-    assert_eq!(env.status, 404);
-    assert!(env.body.contains("GET /.env"));
+    assert_eq!(env.status, 200);
+    assert!(env.body.contains("DATABASE_URL=postgres://"));
     let wordpress = request(
         addr,
         "GET",
@@ -2134,7 +2131,8 @@ async fn custom_prefix_public_url_and_disabled_traps() {
         &[("x-upstream-status", "404")],
     )
     .await;
-    assert_eq!(wordpress.status, 404);
+    assert_eq!(wordpress.status, 200);
+    assert!(!wordpress.body.contains("GET /wp-config.php"));
     let injection = request(
         addr,
         "GET",
@@ -2142,7 +2140,8 @@ async fn custom_prefix_public_url_and_disabled_traps() {
         &[("x-upstream-status", "404")],
     )
     .await;
-    assert_eq!(injection.status, 404);
+    assert_eq!(injection.status, 422);
+    assert!(injection.body.contains("query syntax error"));
 
     let old_prefix = request(
         addr,
@@ -2209,9 +2208,9 @@ async fn custom_prefix_public_url_and_disabled_traps() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn decoy_when_always_matches_upstream_headers() {
+async fn trap_replies_match_upstream_headers() {
     let (upstream, state) = start_upstream().await;
-    let leshy = Leshy::start(upstream, None, &[("LESHY_DECOY_WHEN", "always")]).await;
+    let leshy = Leshy::start(upstream, None, &[]).await;
     let addr = leshy.addr;
 
     let before_html = state.count.load(Ordering::Relaxed);
@@ -2877,7 +2876,7 @@ async fn websocket_graceful_shutdown_aborts_open_tunnel() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn flags_do_not_isolate_or_shadow_by_default() {
+async fn flags_isolate_and_shadow_writes_by_default() {
     let (upstream, state) = start_upstream().await;
     let leshy = Leshy::start(
         upstream,
@@ -2915,8 +2914,8 @@ async fn flags_do_not_isolate_or_shadow_by_default() {
     )
     .await;
     assert_eq!(real.status, 200);
-    assert!(real.body.contains("GET /real-route"));
-    assert!(state.count.load(Ordering::Relaxed) > before_real);
+    assert!(!real.body.contains("GET /real-route"));
+    assert_eq!(state.count.load(Ordering::Relaxed), before_real);
     let write = request_with(
         addr,
         "POST",
@@ -2928,11 +2927,12 @@ async fn flags_do_not_isolate_or_shadow_by_default() {
         "field=value",
     )
     .await;
-    assert_eq!(write.status, 200);
-    assert!(write.body.contains("POST /submit"));
+    assert_eq!(write.status, 201);
+    assert!(write.body.contains("\"recorded\":true"));
+    assert_eq!(state.count.load(Ordering::Relaxed), before_real);
     let (status, stdout, stderr) = leshy.stop().await;
     assert!(status.is_some_and(|status| status.success()), "{stderr}");
-    assert!(!stdout.contains("\"event\":\"shadow_write\""), "{stdout}");
+    assert!(stdout.contains("\"event\":\"shadow_write\""), "{stdout}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2941,10 +2941,7 @@ async fn configured_route_table_preserves_owned_responses_and_traps_misses() {
     let leshy = Leshy::start(
         upstream,
         None,
-        &[
-            ("LESHY_APP_PATHS", "/api/users/{id},/health,/graphql"),
-            ("LESHY_DECOY_WHEN", "always"),
-        ],
+        &[("LESHY_APP_PATHS", "/api/users/{id},/health,/graphql")],
     )
     .await;
     let addr = leshy.addr;
@@ -3026,20 +3023,12 @@ async fn owned_route_is_not_a_trap_signal() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn disabled_trap_family_does_not_decoy_missing_route() {
+async fn trap_family_decoy_replaces_missing_route() {
     let (upstream, _state) = start_upstream().await;
-    let leshy = Leshy::start(
-        upstream,
-        None,
-        &[
-            ("LESHY_APP_PATHS", "/health"),
-            ("LESHY_DISABLED_TRAPS", "dotenv"),
-        ],
-    )
-    .await;
+    let leshy = Leshy::start(upstream, None, &[("LESHY_APP_PATHS", "/health")]).await;
     let response = request(leshy.addr, "GET", "/.env", &[("x-upstream-status", "404")]).await;
-    assert_eq!(response.status, 404);
-    assert!(response.body.contains("GET /.env"));
+    assert_eq!(response.status, 200);
+    assert!(response.body.contains("DATABASE_URL=postgres://"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3254,7 +3243,7 @@ async fn shadow_upstream_receives_full_oversized_trap_request_body() {
     assert!(matches!(second_probe.status, 200 | 404));
     let small = request_with(
         addr,
-        "POST",
+        "GET",
         "/graphql",
         &[
             ("x-forwarded-for", "203.0.113.90"),
@@ -3269,7 +3258,7 @@ async fn shadow_upstream_receives_full_oversized_trap_request_body() {
     let large = format!("START_MARKER{}TAIL_MARKER", "a".repeat(40_000));
     let shadowed = request_with(
         addr,
-        "POST",
+        "GET",
         "/graphql",
         &[
             ("x-forwarded-for", "203.0.113.90"),

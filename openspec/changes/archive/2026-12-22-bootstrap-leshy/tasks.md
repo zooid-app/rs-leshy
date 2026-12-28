@@ -81,6 +81,10 @@
 - [x] 11.5 Fake npm and PyPI registry with CI token lure, bounded stalled download that fails, and own-host package names, with tests
 - [x] 11.6 Azure and GCP cloud canaries, signed backup links and AWS canary tests
 - [x] 11.7 Inert decoy repository archive and `.git` directory with a 403 note, with tests that it carries no hook or expanding archive
+- [x] 11.8 Killing traps on by default but gated to automated clients: memory bomb, tarbomb and file flood with valid gzip and size bounds, with tests
+- [x] 11.9 Hanging git hook paths and the hooked repository archive with fsmonitor and package hooks for automated clients only, with tests
+- [x] 11.10 Spec, strategy, playbook and config wording updated; killing traps verified with a browser-like client and an automated client against a real upstream
+- [x] 11.11 Behaviour switches removed: traps, hidden links, breadcrumbs, confusion, isolation and shadowed writes are on by default; tuning settings stay configurable
 
 ## 12. Dashboard
 

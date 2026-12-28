@@ -331,13 +331,7 @@ def main():
             env=leshy_env(
                 upstream_port,
                 features_port,
-                {
-                    "LESHY_BREADCRUMBS": "true",
-                    "LESHY_INJECT_LINKS": "true",
-                    "LESHY_TARPIT_MS": "250",
-                    "LESHY_DISRUPTION": "true",
-                    "LESHY_SHADOW_WRITES": "true",
-                },
+                {"LESHY_TARPIT_MS": "250"},
             ),
         )
         wait_port(features_port)

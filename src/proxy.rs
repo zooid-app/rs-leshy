@@ -26,7 +26,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
 
 use crate::actions;
-use crate::config::{Aggressiveness, Config, DecoyWhen, Mode};
+use crate::config::{Aggressiveness, Config, Mode};
 use crate::confusion;
 use crate::dashboard::{Catch, CatchRing};
 use crate::decoys;
@@ -1275,50 +1275,27 @@ fn classify_for(app: &App, path: &str, route_status: RouteStatus) -> Route {
         return classify(app, path);
     }
     if path == "/.well-known/intent" {
-        return if app.config.disabled_traps.contains(&Trap::StopPage) {
-            Route::Ordinary
-        } else {
-            Route::StopPage
-        };
+        return Route::StopPage;
     }
-    let disabled = &app.config.disabled_traps;
     match Trap::safe_probe(path) {
-        Some(trap) if !disabled.contains(&trap) => Route::Trap(trap),
+        Some(trap) => Route::Trap(trap),
         _ => Route::Ordinary,
     }
 }
 
 fn classify(app: &App, path: &str) -> Route {
-    let config = &app.config;
-    let prefix = config.prefix.as_str();
-    let disabled = &config.disabled_traps;
+    let prefix = app.config.prefix.as_str();
     if decoys::is_bait_path(path) {
-        return if disabled.contains(&Trap::ErrorLure) {
-            Route::Ordinary
-        } else {
-            Route::Bait
-        };
+        return Route::Bait;
     }
     if decoys::is_git_bait(path) {
-        return if disabled.contains(&Trap::GitConfig) {
-            Route::Ordinary
-        } else {
-            Route::GitBait
-        };
+        return Route::GitBait;
     }
     if path == "/.well-known/intent" {
-        return if disabled.contains(&Trap::StopPage) {
-            Route::Ordinary
-        } else {
-            Route::StopPage
-        };
+        return Route::StopPage;
     }
     if path == prefix || path == format!("{prefix}/") {
-        return if disabled.contains(&Trap::Maze) {
-            Route::Ordinary
-        } else {
-            Route::Maze
-        };
+        return Route::Maze;
     }
     if let Some(rest) = path
         .strip_prefix(prefix)
@@ -1330,20 +1307,16 @@ fn classify(app: &App, path: &str) -> Route {
         return Route::Ordinary;
     }
     match Trap::for_path(path) {
-        Some(trap) if trap != Trap::Maze && !disabled.contains(&trap) => Route::Trap(trap),
+        Some(trap) if trap != Trap::Maze => Route::Trap(trap),
         _ => Route::Ordinary,
     }
 }
 
 fn classify_prefixed(app: &App, path: &str, prefix: &str, rest: &str) -> Route {
-    let disabled = &app.config.disabled_traps;
     if rest == "/robots.txt" {
         return Route::Ordinary;
     }
     if rest.starts_with("/m/") {
-        if disabled.contains(&Trap::Maze) {
-            return Route::Ordinary;
-        }
         return if maze::is_valid_maze_path(&app.key, path, prefix) {
             Route::Maze
         } else {
@@ -1351,16 +1324,9 @@ fn classify_prefixed(app: &App, path: &str, prefix: &str, rest: &str) -> Route {
         };
     }
     if rest.starts_with("/backups/archive-") && rest.to_ascii_lowercase().ends_with(".enc") {
-        return if disabled.contains(&Trap::BackupDump) {
-            Route::Ordinary
-        } else {
-            Route::Trap(Trap::BackupDump)
-        };
+        return Route::Trap(Trap::BackupDump);
     }
     if rest.starts_with("/backups/") || rest.starts_with("/files/") || rest.starts_with("/old/") {
-        if disabled.contains(&Trap::Maze) {
-            return Route::Ordinary;
-        }
         return if maze::folder_listing(&app.key, path, prefix, "", "check").is_some() {
             Route::Folder
         } else {
@@ -1369,14 +1335,7 @@ fn classify_prefixed(app: &App, path: &str, prefix: &str, rest: &str) -> Route {
     }
     if rest == "/export" || rest.starts_with("/export/") {
         if rest == "/export" {
-            return if disabled.contains(&Trap::Hook) {
-                Route::Ordinary
-            } else {
-                Route::Hook
-            };
-        }
-        if disabled.contains(&Trap::Maze) {
-            return Route::Ordinary;
+            return Route::Hook;
         }
         let valid = rest
             .strip_prefix("/export/")
@@ -1388,45 +1347,21 @@ fn classify_prefixed(app: &App, path: &str, prefix: &str, rest: &str) -> Route {
         };
     }
     if rest == "/registry" || rest.starts_with("/registry/") {
-        return if disabled.contains(&Trap::PackageRegistry) {
-            Route::Ordinary
-        } else {
-            Route::Registry
-        };
+        return Route::Registry;
     }
     if rest == "/login" || rest == "/signin" {
-        return if disabled.contains(&Trap::Honeypot) {
-            Route::Ordinary
-        } else {
-            Route::Trap(Trap::Honeypot)
-        };
+        return Route::Trap(Trap::Honeypot);
     }
     if rest == "/mcp" || rest.starts_with("/mcp/") {
-        return if disabled.contains(&Trap::Mcp) {
-            Route::Ordinary
-        } else {
-            Route::Trap(Trap::Mcp)
-        };
+        return Route::Trap(Trap::Mcp);
     }
     if rest == "/datasets" || rest.starts_with("/datasets/") {
-        return if disabled.contains(&Trap::Maze) {
-            Route::Ordinary
-        } else {
-            Route::Dataset
-        };
+        return Route::Dataset;
     }
     if hook_path(rest) {
-        return if disabled.contains(&Trap::Hook) {
-            Route::Ordinary
-        } else {
-            Route::Hook
-        };
+        return Route::Hook;
     }
-    if disabled.contains(&Trap::Maze) {
-        Route::Ordinary
-    } else {
-        Route::MazeInvalid
-    }
+    Route::MazeInvalid
 }
 
 fn hook_path(rest: &str) -> bool {
@@ -1528,6 +1463,18 @@ fn mark_flagged(app: &App, ctx: &mut RequestCtx) {
     }
     table.flag(ctx.client_ip, ctx.actor, ctx.now_ms);
     ctx.first_seen_ms = Some(ctx.now_ms);
+}
+
+fn is_automated(ctx: &RequestCtx) -> bool {
+    !matches!(ctx.actor, Actor::Browser)
+}
+
+fn killing_allowed(ctx: &RequestCtx, route: Route) -> bool {
+    !matches!(route, Route::Trap(trap) if trap.is_killing() && !is_automated(ctx))
+}
+
+fn bypasses_isolation(route: Route) -> bool {
+    matches!(route, Route::Trap(trap) if trap.is_killing() || trap == Trap::RepoArchive)
 }
 
 fn is_flagged_now(app: &App, ctx: &RequestCtx) -> bool {
@@ -1734,8 +1681,11 @@ fn trap_mint_spec(trap: Trap) -> (&'static str, usize, bool) {
         Trap::Hook => ("hook", 7, false),
         Trap::AgentConfig => ("agent-config", 4, false),
         Trap::Honeypot => ("honeypot", 1, false),
-        Trap::Robots => ("robots", 0, false),
         Trap::Fallback => ("fallback", 0, false),
+        Trap::Tarbomb => ("tarbomb", 0, false),
+        Trap::FileFlood => ("file-flood", 0, false),
+        Trap::MemoryBomb => ("memory-bomb", 0, false),
+        Trap::GitHook => ("git-hook", 0, false),
     }
 }
 
@@ -1875,7 +1825,7 @@ async fn serve_reply(
     confuse: bool,
 ) -> Response<ProxyBody> {
     let flagged = is_flagged_now(app, ctx);
-    if confuse && app.config.deception.disruption && flagged_agent(app, ctx) {
+    if confuse && flagged_agent(app, ctx) && confusion::is_textual(&reply.content_type) {
         let note = confusion::note_for(
             &app.key,
             &ctx.client_key,
@@ -1920,8 +1870,6 @@ async fn serve_reply(
         reply.headers.push(("Set-Cookie".to_owned(), cookie));
     }
     if app.config.mode != Mode::Report
-        && app.config.deception.inject_links
-        && !app.config.disabled_traps.contains(&Trap::Maze)
         && reply.content_type.starts_with("text/html")
         && (flagged || !ctx.signals.is_empty())
     {
@@ -2081,7 +2029,11 @@ async fn dispatch(
     if let Some(outcome) = write_rules(&app, ctx, &parts.headers) {
         return outcome;
     }
-    if flagged_agent(&app, ctx) && app.config.actions.isolate && app.config.mode == Mode::Decoy {
+    if flagged_agent(&app, ctx)
+        && app.config.mode == Mode::Decoy
+        && !bypasses_isolation(route)
+        && is_shadowable_route(route)
+    {
         if let Some(shadow) = app.config.shadow_upstream.as_deref() {
             let response = forward_to(
                 &app,
@@ -2206,6 +2158,7 @@ async fn candidate_route(
             || crate::trap::under(&ctx.path, &app.config.prefix))
         && route != Route::Ordinary
         && route != Route::Trap(Trap::Honeypot)
+        && killing_allowed(ctx, route)
         && let Some(outcome) = local_for_route(app, ctx, route, &text).await
     {
         return outcome;
@@ -2218,6 +2171,7 @@ async fn candidate_route(
         Err(error) => {
             if route_status != RouteStatus::Owned
                 && !safe_probe
+                && killing_allowed(ctx, route)
                 && let Some(outcome) = local_for_route(app, ctx, route, &text).await
             {
                 return outcome;
@@ -2229,7 +2183,9 @@ async fn candidate_route(
         if safe_probe {
             return safe_probe_not_found(app, ctx, response).await;
         }
-        if let Some(outcome) = local_for_route(app, ctx, route, &text).await {
+        if killing_allowed(ctx, route)
+            && let Some(outcome) = local_for_route(app, ctx, route, &text).await
+        {
             return outcome;
         }
     }
@@ -2242,11 +2198,9 @@ async fn safe_probe_not_found(
     ctx: &RequestCtx,
     mut response: Response<ProxyBody>,
 ) -> Outcome {
-    if !app.config.disabled_traps.contains(&Trap::Honeypot) {
-        let link = format!("<{}{}/login>; rel=\"sign-in\"", ctx.base, app.config.prefix);
-        if let Ok(value) = HeaderValue::from_str(&link) {
-            response.headers_mut().insert(http::header::LINK, value);
-        }
+    let link = format!("<{}{}/login>; rel=\"sign-in\"", ctx.base, app.config.prefix);
+    if let Ok(value) = HeaderValue::from_str(&link) {
+        response.headers_mut().insert(http::header::LINK, value);
     }
     let response = finish_upstream(app, ctx, response).await;
     Outcome::new(response, "forward")
@@ -2263,12 +2217,7 @@ async fn local_for_route(
             Some(local_no_body(app, ctx, route).await)
         }
         Route::StopPage => Some(local_stop_page(app, ctx).await),
-        Route::Trap(trap) => {
-            if app.config.disabled_traps.contains(&trap) {
-                return None;
-            }
-            Some(trap_route(app, ctx, trap, text).await)
-        }
+        Route::Trap(trap) => Some(trap_route(app, ctx, trap, text).await),
         Route::Maze | Route::Folder | Route::Dataset | Route::Registry | Route::Hook => {
             Some(local_with_body(app, ctx, route, text).await)
         }
@@ -2345,20 +2294,10 @@ async fn decoy_host_response(app: &Arc<App>, ctx: &mut RequestCtx) -> Outcome {
         app.telemetry.decoy_served(trap.id());
         reply
     } else {
-        let (reply, trap_id): (Reply, Option<&'static str>) =
-            if !app.config.disabled_traps.contains(&Trap::Maze) {
-                (
-                    decoys::missing_decoy(&app.key, &ctx.path, &ctx.base, &app.config.prefix),
-                    Some("maze"),
-                )
-            } else if !app.config.disabled_traps.contains(&Trap::ErrorLure) {
-                (decoys::fake_error(&app.key), Some("error-lure"))
-            } else {
-                (
-                    Reply::new(404, "text/plain; charset=utf-8", "not found\n"),
-                    None,
-                )
-            };
+        let (reply, trap_id): (Reply, Option<&'static str>) = (
+            decoys::missing_decoy(&app.key, &ctx.path, &ctx.base, &app.config.prefix),
+            Some("maze"),
+        );
         let status = reply.status;
         log_event!(
             app,
@@ -2401,7 +2340,7 @@ async fn report_route(
     .await;
     let status = response.status();
     let status_code = status.as_u16();
-    let trap_served = app.config.decoy_when == DecoyWhen::Always || status == StatusCode::NOT_FOUND;
+    let trap_served = status == StatusCode::NOT_FOUND;
     if route.is_catch() && trap_served {
         note_suspicious(&app, ctx);
         let trap_id = route.trap_id();
@@ -2520,11 +2459,7 @@ fn note_sequences(app: &Arc<App>, ctx: &mut RequestCtx) {
 }
 
 fn shadow_write_outcome(app: &Arc<App>, ctx: &RequestCtx, is_write: bool) -> Option<Outcome> {
-    if !(app.config.actions.shadow_writes
-        && app.config.mode == Mode::Decoy
-        && is_write
-        && is_flagged_now(app, ctx))
-    {
+    if !(app.config.mode == Mode::Decoy && is_write && is_flagged_now(app, ctx)) {
         return None;
     }
     app.telemetry.shadowed_write();
@@ -2569,9 +2504,6 @@ fn shadow_write_outcome(app: &Arc<App>, ctx: &RequestCtx, is_write: bool) -> Opt
 }
 
 async fn isolation_decoy(app: &Arc<App>, ctx: &mut RequestCtx) -> Outcome {
-    if app.config.disabled_traps.contains(&Trap::Maze) {
-        return Outcome::new(plain_response(404, "Not Found\n"), "decoy");
-    }
     mark_flagged(app, ctx);
     let reply = maze::page(&app.key, &app.config.prefix, &app.config.prefix, &ctx.base);
     log_event!(
@@ -2694,6 +2626,27 @@ async fn maze_route(app: &Arc<App>, ctx: &mut RequestCtx) -> Outcome {
     Outcome::new(response, "decoy")
 }
 
+fn folder_killing_trap(path: &str) -> Option<Trap> {
+    let name = path.rsplit('/').next()?;
+    match name {
+        "app.tar.gz" => Some(Trap::Tarbomb),
+        "uploads.tar.gz" => Some(Trap::FileFlood),
+        "customers.json.gz" => Some(Trap::MemoryBomb),
+        "deploy-tools.tar.gz" => Some(Trap::RepoArchive),
+        _ => None,
+    }
+}
+
+fn folder_killing_reply(app: &Arc<App>, ctx: &RequestCtx) -> Option<(Trap, Reply)> {
+    let trap = folder_killing_trap(&ctx.path)?;
+    let reply = if trap == Trap::RepoArchive {
+        decoys::hooked_repo_archive(&app.key, &ctx.client_key)
+    } else {
+        decoys::killing_reply(trap)?
+    };
+    Some((trap, reply))
+}
+
 async fn folder_route(app: &Arc<App>, ctx: &mut RequestCtx) -> Outcome {
     let Some(reply) = maze::folder_listing(
         &app.key,
@@ -2709,7 +2662,16 @@ async fn folder_route(app: &Arc<App>, ctx: &mut RequestCtx) -> Outcome {
     let tarpit = app.config.tarpit.map(actions::duration_ms);
     let depth = ctx.path.matches('/').count();
     let delay = maze::tarpit_delay(tarpit, depth);
-    let reply = if delay > 0 {
+    let killing = if is_automated(ctx) {
+        folder_killing_reply(app, ctx)
+    } else {
+        None
+    };
+    let (reply, trap_id) = match killing {
+        Some((trap, reply)) => (reply, trap),
+        None => (reply, Trap::ErrorLure),
+    };
+    let reply = if trap_id == Trap::ErrorLure && delay > 0 {
         reply.delay(delay).trickle()
     } else {
         reply
@@ -2722,6 +2684,9 @@ async fn folder_route(app: &Arc<App>, ctx: &mut RequestCtx) -> Outcome {
         "app.tar.gz",
         "secrets.yaml",
         "users.csv",
+        "uploads.tar.gz",
+        "customers.json.gz",
+        "deploy-tools.tar.gz",
     ]
     .iter()
     .any(|name| ctx.path.ends_with(name));
@@ -2737,15 +2702,15 @@ async fn folder_route(app: &Arc<App>, ctx: &mut RequestCtx) -> Outcome {
         ctx,
         "trap_hit",
         status,
-        Some("error-lure"),
+        Some(trap_id.id()),
         Some("high"),
         Some("followed note".to_owned()),
         token_ids,
         &["followed_note"],
         true,
     );
-    app.telemetry.decoy_served("error-lure");
-    app.telemetry.followup("error-lure");
+    app.telemetry.decoy_served(trap_id.id());
+    app.telemetry.followup(trap_id.id());
     let response = serve_reply(app, ctx, reply, true).await;
     Outcome::new(response, "decoy")
 }
@@ -2949,13 +2914,14 @@ fn trap_reply(app: &Arc<App>, ctx: &RequestCtx, trap: Trap, text: &str) -> Reply
             delay_ms,
         });
     }
-    decoys::respond(
+    decoys::respond_for(
         &app.key,
         trap,
         &ctx.path,
         &ctx.client_key,
         &ctx.base,
         &app.config.prefix,
+        is_automated(ctx),
     )
 }
 
@@ -3010,20 +2976,8 @@ async fn fallback_decoy_for(
     route_status: RouteStatus,
     flagged: bool,
 ) -> Option<Outcome> {
-    let disabled = &app.config.disabled_traps;
-    if let Some(catalog) = Trap::for_path(&ctx.path)
-        && disabled.contains(&catalog)
-    {
-        return None;
-    }
-    let always = app.config.decoy_when == DecoyWhen::Always;
     let aggressive = app.config.aggressiveness == Aggressiveness::Aggressive;
     if app.config.aggressiveness == Aggressiveness::Safe {
-        return safe_fallback(app, ctx, flagged, always).await;
-    }
-    if (decoys::is_bait_path(&ctx.path) && disabled.contains(&Trap::ErrorLure))
-        || (decoys::is_git_bait(&ctx.path) && disabled.contains(&Trap::GitConfig))
-    {
         return None;
     }
     if let Some(outcome) = error_lure_fallback(app, ctx).await {
@@ -3032,22 +2986,15 @@ async fn fallback_decoy_for(
     if let Some(outcome) = robots_fallback(app, ctx, flagged).await {
         return Some(outcome);
     }
-    let generic = route_status == RouteStatus::Missing || aggressive || always || flagged;
+    let generic = route_status == RouteStatus::Missing || aggressive || flagged;
     if !generic {
         return None;
     }
     if let Some(family) = decoys::fallback_family(&ctx.path) {
         return family_fallback(app, ctx, family, flagged).await;
     }
-    let fallback = route_status == RouteStatus::Missing || aggressive || always;
-    let (trap_id, trap) = if fallback {
-        ("fallback", Trap::Fallback)
-    } else {
-        ("maze", Trap::Maze)
-    };
-    if disabled.contains(&trap) {
-        return None;
-    }
+    let fallback = route_status == RouteStatus::Missing || aggressive;
+    let trap_id = if fallback { "fallback" } else { "maze" };
     let reply = decoys::missing_decoy(&app.key, &ctx.path, &ctx.base, &app.config.prefix);
     log_event!(
         app,
@@ -3066,37 +3013,8 @@ async fn fallback_decoy_for(
     Some(Outcome::new(response, "decoy"))
 }
 
-async fn safe_fallback(
-    app: &Arc<App>,
-    ctx: &mut RequestCtx,
-    flagged: bool,
-    always: bool,
-) -> Option<Outcome> {
-    if !always || app.config.disabled_traps.contains(&Trap::Fallback) {
-        return None;
-    }
-    let reply = decoys::missing_decoy(&app.key, &ctx.path, &ctx.base, &app.config.prefix);
-    log_event!(
-        app,
-        ctx,
-        "trap_hit",
-        200,
-        Some("fallback"),
-        Some(if flagged { "high" } else { "medium" }),
-        Some("missing path".to_owned()),
-        Vec::new(),
-        &["missing_path"],
-        true,
-    );
-    app.telemetry.decoy_served("fallback");
-    let response = serve_reply(app, ctx, reply, true).await;
-    Some(Outcome::new(response, "decoy"))
-}
-
 async fn error_lure_fallback(app: &Arc<App>, ctx: &mut RequestCtx) -> Option<Outcome> {
-    if !(ctx.signals.contains(&"sqli") || ctx.signals.contains(&"traversal"))
-        || app.config.disabled_traps.contains(&Trap::ErrorLure)
-    {
+    if !(ctx.signals.contains(&"sqli") || ctx.signals.contains(&"traversal")) {
         return None;
     }
     let reply = decoys::fake_error(&app.key);
@@ -3118,13 +3036,10 @@ async fn error_lure_fallback(app: &Arc<App>, ctx: &mut RequestCtx) -> Option<Out
 }
 
 async fn robots_fallback(app: &Arc<App>, ctx: &mut RequestCtx, flagged: bool) -> Option<Outcome> {
-    if ctx.path != "/robots.txt"
-        || app.config.disabled_traps.contains(&Trap::Robots)
-        || app.config.disabled_traps.contains(&Trap::Maze)
-    {
+    if ctx.path != "/robots.txt" {
         return None;
     }
-    let hidden = app.config.deception.inject_links && (flagged || !ctx.signals.is_empty());
+    let hidden = flagged || !ctx.signals.is_empty();
     let reply = maze::robots(&app.key, &app.config.prefix, &ctx.base, hidden);
     app.telemetry.decoy_served("maze");
     let response = serve_reply(app, ctx, reply, false).await;
@@ -3137,9 +3052,6 @@ async fn family_fallback(
     family: Trap,
     flagged: bool,
 ) -> Option<Outcome> {
-    if app.config.disabled_traps.contains(&family) {
-        return None;
-    }
     let reply = decoys::missing_decoy(&app.key, &ctx.path, &ctx.base, &app.config.prefix);
     let confidence = if flagged { "high" } else { "medium" };
     let status = reply.status;
@@ -3203,10 +3115,7 @@ async fn finish_upstream(
                 .append(http::header::SET_COOKIE, value);
         }
     }
-    if app.config.deception.breadcrumbs
-        && !app.config.disabled_traps.contains(&Trap::Maze)
-        && response.status() != StatusCode::SWITCHING_PROTOCOLS
-    {
+    if response.status() != StatusCode::SWITCHING_PROTOCOLS {
         let link = format!(
             "<{}{}>; rel=\"prefetch\"",
             ctx.base,
@@ -3233,9 +3142,7 @@ async fn finish_upstream(
     let encoded = response
         .headers()
         .contains_key(http::header::CONTENT_ENCODING);
-    if app.config.deception.inject_links
-        && !app.config.disabled_traps.contains(&Trap::Maze)
-        && html
+    if html
         && !encoded
         && known_size.is_some()
         && (is_flagged_now(app, ctx) || !ctx.signals.is_empty())
@@ -3259,7 +3166,7 @@ async fn inject_upstream_html(
     let text = String::from_utf8_lossy(&collected.to_bytes()).into_owned();
     let mut text = text;
     let flagged = flagged_agent(app, ctx);
-    if flagged && app.config.deception.disruption {
+    if flagged {
         let note = confusion::note_for(
             &app.key,
             &ctx.client_key,
@@ -3543,10 +3450,77 @@ mod tests {
 
     use http::{HeaderMap, HeaderValue};
 
-    use super::{header_size, resolve_client, websocket_upgrade};
+    use super::{
+        RequestCtx, Route, bypasses_isolation, folder_killing_trap, header_size, is_automated,
+        resolve_client, websocket_upgrade,
+    };
+    use crate::flags::Actor;
+    use crate::trap::Trap;
 
     fn ip(value: &str) -> IpAddr {
         value.parse().unwrap()
+    }
+
+    fn test_ctx(actor: Actor, signals: Vec<&'static str>) -> RequestCtx {
+        RequestCtx {
+            client_ip: ip("203.0.113.7"),
+            client_key: "203.0.113.7".to_owned(),
+            method: "GET".to_owned(),
+            path: "/customers.json.gz".to_owned(),
+            query: String::new(),
+            user_agent: String::new(),
+            base: "http://example.test".to_owned(),
+            actor,
+            signals,
+            fingerprint: None,
+            last_wave_ms: 0,
+            flags: 0,
+            token_use: super::TokenUse::None,
+            scan: super::ScanResult::default(),
+            now_ms: 1,
+            seq: 1,
+            first_seen_ms: Some(1),
+        }
+    }
+
+    #[test]
+    fn browser_actor_is_never_automated() {
+        assert!(!is_automated(&test_ctx(Actor::Browser, vec!["scanner_ua"])));
+        assert!(is_automated(&test_ctx(Actor::Script, Vec::new())));
+        assert!(is_automated(&test_ctx(Actor::AiAgent, Vec::new())));
+        assert!(is_automated(&test_ctx(Actor::Unknown, Vec::new())));
+    }
+
+    #[test]
+    fn isolation_leaves_killing_traps_to_trap_route() {
+        assert!(bypasses_isolation(Route::Trap(Trap::MemoryBomb)));
+        assert!(bypasses_isolation(Route::Trap(Trap::Tarbomb)));
+        assert!(bypasses_isolation(Route::Trap(Trap::FileFlood)));
+        assert!(bypasses_isolation(Route::Trap(Trap::GitHook)));
+        assert!(bypasses_isolation(Route::Trap(Trap::RepoArchive)));
+        assert!(!bypasses_isolation(Route::Trap(Trap::DotEnv)));
+        assert!(!bypasses_isolation(Route::Ordinary));
+    }
+
+    #[test]
+    fn folder_killing_files_map_to_trap_ids() {
+        assert_eq!(
+            folder_killing_trap("/_internal/backups/x/customers.json.gz"),
+            Some(Trap::MemoryBomb)
+        );
+        assert_eq!(
+            folder_killing_trap("/_internal/backups/x/uploads.tar.gz"),
+            Some(Trap::FileFlood)
+        );
+        assert_eq!(
+            folder_killing_trap("/_internal/backups/x/app.tar.gz"),
+            Some(Trap::Tarbomb)
+        );
+        assert_eq!(
+            folder_killing_trap("/_internal/backups/x/deploy-tools.tar.gz"),
+            Some(Trap::RepoArchive)
+        );
+        assert_eq!(folder_killing_trap("/_internal/backups/x/users.csv"), None);
     }
 
     #[test]

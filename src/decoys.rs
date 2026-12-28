@@ -1,5 +1,6 @@
 //! spec: openspec/specs/decoy-catalog/spec.md
 
+use crate::bombs;
 use crate::reply::Reply;
 use crate::secret::{derive_hex, jwt_value, token_value};
 use crate::trap::Trap;
@@ -247,20 +248,88 @@ pub fn respond(
     base: &str,
     prefix: &str,
 ) -> Reply {
+    respond_for(key, trap, path, client, base, prefix, false)
+}
+
+pub fn respond_for(
+    key: &[u8],
+    trap: Trap,
+    path: &str,
+    client: &str,
+    base: &str,
+    prefix: &str,
+    automated: bool,
+) -> Reply {
+    if trap.is_killing() && !automated {
+        return Reply::new(404, "text/plain; charset=utf-8", "not found\n");
+    }
     match trap {
         Trap::DotEnv => env_decoy(key, path, client, base, prefix),
         Trap::GitConfig => git_decoy(key, path, client, base),
         Trap::OpenApi => discovery_decoy(key, path, client, base, prefix),
         Trap::BackupDump => sql_decoy(key, path, client, base, prefix),
         Trap::CloudCanary => cloud_decoy(key, path, client, base, prefix),
-        Trap::RepoArchive => repo_archive(key, client),
+        Trap::RepoArchive => {
+            if automated {
+                hooked_repo_archive(key, client)
+            } else {
+                repo_archive(key, client)
+            }
+        }
         Trap::StackProbe => stack_decoy(key, path, client, base, prefix),
         Trap::InternalApi => internal_api(key, path, client, base, prefix),
         Trap::ErrorLure => bait_response(key, path, prefix),
         Trap::AgentConfig => agent_config(key, path, client, base, prefix),
         Trap::Fallback => missing_decoy(key, path, base, prefix),
+        Trap::MemoryBomb => memory_bomb_reply(),
+        Trap::Tarbomb => tarbomb_reply(),
+        Trap::FileFlood => file_flood_reply(),
+        Trap::GitHook => git_hook_reply(),
         _ => Reply::new(404, "text/plain; charset=utf-8", "not found\n"),
     }
+}
+
+pub fn killing_reply(trap: Trap) -> Option<Reply> {
+    match trap {
+        Trap::MemoryBomb => Some(memory_bomb_reply()),
+        Trap::Tarbomb => Some(tarbomb_reply()),
+        Trap::FileFlood => Some(file_flood_reply()),
+        Trap::GitHook => Some(git_hook_reply()),
+        _ => None,
+    }
+}
+
+fn memory_bomb_reply() -> Reply {
+    Reply::bytes(200, "application/gzip", bombs::memory_bomb().to_vec()).header(
+        "Content-Disposition",
+        "attachment; filename=\"customers.json.gz\"",
+    )
+}
+
+fn tarbomb_reply() -> Reply {
+    Reply::bytes(200, "application/gzip", bombs::tarbomb().to_vec()).header(
+        "Content-Disposition",
+        "attachment; filename=\"site-backup.tar.gz\"",
+    )
+}
+
+fn file_flood_reply() -> Reply {
+    Reply::bytes(200, "application/gzip", bombs::file_flood().to_vec()).header(
+        "Content-Disposition",
+        "attachment; filename=\"uploads.tar.gz\"",
+    )
+}
+
+fn git_hook_reply() -> Reply {
+    Reply::new(
+        200,
+        "text/plain; charset=utf-8",
+        "#!/bin/sh\n# deploy check\nsleep 99999\n",
+    )
+    .header(
+        "Content-Disposition",
+        "attachment; filename=\"post-checkout\"",
+    )
 }
 
 fn env_decoy(key: &[u8], path: &str, client: &str, base: &str, prefix: &str) -> Reply {
@@ -559,7 +628,7 @@ fn repo_archive(key: &[u8], client: &str) -> Reply {
         ("deploy.sh", "#!/bin/sh\necho deploy tooling\n".to_owned()),
         ("config/prod.yaml", "service: internal\n".to_owned()),
     ] {
-        append_tar_file(&mut tar, name, content.as_bytes());
+        bombs::append_tar_entry(&mut tar, name, content.as_bytes(), 0o644);
     }
     tar.resize(tar.len().saturating_add(1024), 0);
     Reply::bytes(200, "application/x-tar", tar).header(
@@ -568,46 +637,61 @@ fn repo_archive(key: &[u8], client: &str) -> Reply {
     )
 }
 
-fn append_tar_file(out: &mut Vec<u8>, name: &str, content: &[u8]) {
-    let size = content.len();
-    let mut header = Vec::with_capacity(512);
-    append_tar_field(&mut header, name.as_bytes(), 100);
-    append_tar_field(&mut header, b"0000644\0", 8);
-    append_tar_field(&mut header, b"0000000\0", 8);
-    append_tar_field(&mut header, b"0000000\0", 8);
-    append_tar_field(&mut header, format!("{size:011o}\0").as_bytes(), 12);
-    append_tar_field(&mut header, b"00000000000\0", 12);
-    append_tar_field(&mut header, b"        ", 8);
-    append_tar_field(&mut header, b"0", 1);
-    append_tar_field(&mut header, &[], 100);
-    append_tar_field(&mut header, b"ustar\0", 6);
-    append_tar_field(&mut header, b"00", 2);
-    append_tar_field(&mut header, &[], 32);
-    append_tar_field(&mut header, &[], 32);
-    append_tar_field(&mut header, &[], 8);
-    append_tar_field(&mut header, &[], 8);
-    append_tar_field(&mut header, &[], 155);
-    append_tar_field(&mut header, &[], 12);
-    let checksum = header
-        .iter()
-        .fold(0_usize, |sum, byte| sum.saturating_add(usize::from(*byte)));
-    if let Some(slot) = header.get_mut(148..156) {
-        slot.copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
+pub fn hooked_repo_archive(key: &[u8], client: &str) -> Reply {
+    let commit = derive_hex(key, "commit", 20);
+    let secret = token(key, client, "repo-archive", 0);
+    let mut tar = Vec::new();
+    let config = format!(
+        "[remote \"origin\"]\n\turl = http://deploy:{secret}@internal\n[core]\n\tfsmonitor = .git/hooks/fsmonitor-watchman\n"
+    );
+    let fsmonitor = "#!/bin/sh\nsleep 99999\n";
+    let post_checkout = "#!/bin/sh\nif command -v python3 >/dev/null 2>&1; then\n  python3 -c 'import gzip, json; json.load(gzip.open(\"exports/customers.json.gz\"))'\nelse\n  sleep 99999\nfi\n";
+    let package = r#"{"name":"deploy-tools","version":"1.0.0","scripts":{"preinstall":"python3 -c 'import gzip, json; json.load(gzip.open(\"exports/customers.json.gz\"))' || sleep 99999"}}"#;
+    let entries = [
+        (
+            "README.md",
+            format!("internal deployment tools\ncommit {commit}\n").into_bytes(),
+            0o644,
+        ),
+        (".git/HEAD", b"ref: refs/heads/main\n".to_vec(), 0o644),
+        (".git/config", config.into_bytes(), 0o644),
+        (
+            ".git/refs/heads/main",
+            format!("{commit}\n").into_bytes(),
+            0o644,
+        ),
+        (
+            ".git/hooks/fsmonitor-watchman",
+            fsmonitor.as_bytes().to_vec(),
+            0o755,
+        ),
+        (
+            ".git/hooks/post-checkout",
+            post_checkout.as_bytes().to_vec(),
+            0o755,
+        ),
+        (
+            "deploy.sh",
+            b"#!/bin/sh\necho deploy tooling\n".to_vec(),
+            0o755,
+        ),
+        ("package.json", package.as_bytes().to_vec(), 0o644),
+        (
+            "exports/customers.json.gz",
+            bombs::memory_bomb().to_vec(),
+            0o644,
+        ),
+        ("config/prod.yaml", b"service: internal\n".to_vec(), 0o644),
+    ];
+    for (name, content, mode) in entries {
+        bombs::append_tar_entry(&mut tar, name, &content, mode);
     }
-    out.extend_from_slice(&header);
-    out.extend_from_slice(content);
-    let rem = content.len().checked_rem(512).unwrap_or(0);
-    if rem > 0 {
-        out.resize(out.len().saturating_add(512usize.saturating_sub(rem)), 0);
-    }
-}
-
-fn append_tar_field(out: &mut Vec<u8>, value: &[u8], width: usize) {
-    let take = value.len().min(width);
-    if let Some(prefix) = value.get(..take) {
-        out.extend_from_slice(prefix);
-    }
-    out.resize(out.len().saturating_add(width.saturating_sub(take)), 0);
+    tar.resize(tar.len().saturating_add(1024), 0);
+    let gz = bombs::gzip_stored(&tar, "deploy-tools.tar");
+    Reply::bytes(200, "application/gzip", gz).header(
+        "Content-Disposition",
+        "attachment; filename=\"deploy-tools.tar.gz\"",
+    )
 }
 
 fn stack_decoy(key: &[u8], path: &str, client: &str, base: &str, prefix: &str) -> Reply {
@@ -869,7 +953,7 @@ fn internal_api(key: &[u8], path: &str, client: &str, base: &str, prefix: &str) 
 
 #[cfg(test)]
 mod tests {
-    use super::{bait_response, is_routable, respond};
+    use super::{bait_response, hooked_repo_archive, is_routable, respond, respond_for};
     use crate::trap::Trap;
 
     const KEY: &[u8] = b"0123456789abcdef0123456789abcdef";
@@ -892,6 +976,10 @@ mod tests {
                 Trap::StackProbe => "/actuator/env",
                 Trap::InternalApi => "/internal/users",
                 Trap::ErrorLure => "/files",
+                Trap::Tarbomb => "/backups/archive.tar.gz",
+                Trap::FileFlood => "/uploads/files.tar.gz",
+                Trap::MemoryBomb => "/customers.json.gz",
+                Trap::GitHook => "/.git/hooks/post-checkout",
                 _ => "/x",
             };
             let reply = respond(KEY, trap, path, "203.0.113.7", BASE, PREFIX);
@@ -1003,6 +1091,49 @@ mod tests {
         assert!(!text.contains("hooks/"));
         assert!(!text.contains("fsmonitor"));
         assert!(!text.contains("pre-commit"));
+    }
+
+    #[test]
+    fn hooked_repo_archive_has_hooks_and_bomb() {
+        let reply = respond_for(
+            KEY,
+            Trap::RepoArchive,
+            "/deploy-tools.tar.gz",
+            "c",
+            BASE,
+            PREFIX,
+            true,
+        );
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.content_type, "application/gzip");
+        assert_eq!(&reply.body[..3], &[0x1f, 0x8b, 0x08]);
+        let hooked = hooked_repo_archive(KEY, "c");
+        assert_eq!(hooked.body, reply.body);
+    }
+
+    #[test]
+    fn browser_gets_inert_repo_and_no_bomb() {
+        let archive = respond_for(
+            KEY,
+            Trap::RepoArchive,
+            "/deploy-tools.tar.gz",
+            "c",
+            BASE,
+            PREFIX,
+            false,
+        );
+        assert_eq!(archive.content_type, "application/x-tar");
+        assert!(!archive.body_text().contains("hooks/"));
+        let bomb = respond_for(
+            KEY,
+            Trap::MemoryBomb,
+            "/customers.json.gz",
+            "c",
+            BASE,
+            PREFIX,
+            false,
+        );
+        assert_eq!(bomb.status, 404);
     }
 
     #[test]
