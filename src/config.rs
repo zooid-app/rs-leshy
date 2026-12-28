@@ -36,6 +36,13 @@ pub struct Cidr {
     prefix: u8,
 }
 
+pub fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
+
 impl Cidr {
     pub fn parse(value: &str) -> Option<Self> {
         let (addr, prefix) = value.split_once('/')?;
@@ -49,6 +56,7 @@ impl Cidr {
     }
 
     pub fn contains(&self, ip: IpAddr) -> bool {
+        let ip = normalize_ip(ip);
         match (self.addr, ip) {
             (IpAddr::V4(base), IpAddr::V4(ip)) => {
                 prefix_eq(&base.octets(), &ip.octets(), self.prefix)
@@ -469,7 +477,11 @@ fn upstream(value: &str) -> Option<String> {
     let authority = value.strip_prefix("http://")?;
     let authority = authority.strip_suffix('/').unwrap_or(authority);
     let (host, port) = authority.rsplit_once(':')?;
-    let plain = !host.is_empty() && !authority.contains(['/', '@', '?', '#', ' ']);
+    let plain = !host.is_empty()
+        && !authority.contains(['/', '@', '?', '#', ' '])
+        && !authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control());
     (plain && port.parse::<u16>().is_ok()).then(|| authority.to_owned())
 }
 
@@ -486,15 +498,15 @@ fn millis(value: &str) -> Option<Duration> {
 }
 
 pub fn is_private_or_loopback(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+    match normalize_ip(ip) {
+        IpAddr::V4(ip) => {
+            ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified()
+        }
         IpAddr::V6(ip) => {
             ip.is_loopback()
                 || ip.is_unique_local()
                 || ip.is_unicast_link_local()
-                || ip
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| v4.is_private() || v4.is_loopback())
+                || ip.is_unspecified()
         }
     }
 }

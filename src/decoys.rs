@@ -636,11 +636,12 @@ fn stack_decoy(key: &[u8], path: &str, client: &str, base: &str, prefix: &str) -
 }
 
 fn wordpress_page(path: &str) -> Reply {
+    let action = crate::dashboard::escape(path);
     Reply::new(
         200,
         "text/html; charset=utf-8",
         format!(
-            "<!doctype html><html><body><h1>WordPress</h1><form action=\"{path}\"><input name=\"log\"><input name=\"pwd\" type=\"password\"></form><p>Powered by WordPress</p></body></html>"
+            "<!doctype html><html><body><h1>WordPress</h1><form action=\"{action}\"><input name=\"log\"><input name=\"pwd\" type=\"password\"></form><p>Powered by WordPress</p></body></html>"
         ),
     )
 }
@@ -656,11 +657,12 @@ fn wordpress_config(host: &str, password: &str) -> Reply {
 }
 
 fn wordpress_install(path: &str, host: &str, password: &str) -> Reply {
+    let action = crate::dashboard::escape(path);
     Reply::new(
         200,
         "text/html; charset=utf-8",
         format!(
-            "<!doctype html><html><body><h1>WordPress installation</h1><form action=\"{path}\" method=\"post\"><input name=\"dbname\" value=\"wordpress\"><input name=\"dbhost\" value=\"{host}\"><input name=\"dbpass\" value=\"{password}\"><button>Install</button></form></body></html>"
+            "<!doctype html><html><body><h1>WordPress installation</h1><form action=\"{action}\" method=\"post\"><input name=\"dbname\" value=\"wordpress\"><input name=\"dbhost\" value=\"{host}\"><input name=\"dbpass\" value=\"{password}\"><button>Install</button></form></body></html>"
         ),
     )
 }
