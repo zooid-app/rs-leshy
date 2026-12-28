@@ -10,5 +10,6 @@ RUN cargo build --locked --release --target x86_64-unknown-linux-musl
 
 FROM scratch
 COPY --from=build /src/target/x86_64-unknown-linux-musl/release/leshy /leshy
+USER 65534:65534
 EXPOSE 8080
 ENTRYPOINT ["/leshy"]

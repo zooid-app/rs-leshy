@@ -1,4 +1,4 @@
-//! spec: openspec/changes/bootstrap-leshy/specs/reverse-proxy/spec.md
+//! spec: openspec/specs/reverse-proxy/spec.md
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -26,7 +26,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
 
 use crate::actions;
-use crate::config::{Config, Mode};
+use crate::config::{Aggressiveness, Config, Mode};
 use crate::confusion;
 use crate::dashboard::{Catch, CatchRing};
 use crate::decoys;
@@ -36,13 +36,15 @@ use crate::hooks;
 use crate::interactive::{self, InteractiveRequest, TokenUse};
 use crate::maze::{self, DatasetAuth};
 use crate::reply::Reply;
+use crate::routes::{self, RouteStatus, RouteTable};
 use crate::secret::{self, ScanResult};
+use crate::slowdown;
 use crate::telemetry::{Event, Telemetry};
 use crate::trap::Trap;
 
 const BODY_LIMIT: usize = 16 * 1024;
 const HTML_INJECT_LIMIT: usize = 64 * 1024;
-const HOP_HEADERS: [&str; 9] = [
+const HOP_HEADERS: [&str; 10] = [
     "connection",
     "keep-alive",
     "proxy-authenticate",
@@ -52,6 +54,7 @@ const HOP_HEADERS: [&str; 9] = [
     "trailer",
     "transfer-encoding",
     "upgrade",
+    "http2-settings",
 ];
 const SECURITY_HEADERS: [&str; 6] = [
     "server",
@@ -70,6 +73,7 @@ pub enum ProxyBody {
     Full(Full<Bytes>),
     Timed(Pin<Box<TimedBody>>),
     Trickle(Pin<Box<TrickleBody>>),
+    Prefixed(Pin<Box<PrefixedBody>>),
 }
 
 pub struct TrickleBody {
@@ -186,6 +190,14 @@ impl ProxyBody {
             hold,
         }))
     }
+
+    fn prefixed(prefix: Bytes, overflow: Bytes, inner: Option<ProxyBody>) -> Self {
+        Self::Prefixed(Box::pin(PrefixedBody {
+            prefix,
+            overflow,
+            inner: inner.map(Box::new),
+        }))
+    }
 }
 
 impl HttpBody for ProxyBody {
@@ -211,6 +223,7 @@ impl HttpBody for ProxyBody {
             },
             Self::Timed(body) => body.as_mut().poll_frame(cx),
             Self::Trickle(body) => body.as_mut().poll_frame(cx),
+            Self::Prefixed(body) => body.as_mut().poll_frame(cx),
         }
     }
 
@@ -220,6 +233,7 @@ impl HttpBody for ProxyBody {
             Self::Full(body) => body.is_end_stream(),
             Self::Timed(body) => body.inner.is_end_stream(),
             Self::Trickle(body) => body.is_end_stream(),
+            Self::Prefixed(body) => body.is_end_stream(),
         }
     }
 
@@ -229,6 +243,7 @@ impl HttpBody for ProxyBody {
             Self::Full(body) => body.size_hint(),
             Self::Timed(body) => body.inner.size_hint(),
             Self::Trickle(body) => body.size_hint(),
+            Self::Prefixed(body) => body.size_hint(),
         }
     }
 }
@@ -276,6 +291,111 @@ impl HttpBody for TimedBody {
     }
 }
 
+pub struct PrefixedBody {
+    prefix: Bytes,
+    overflow: Bytes,
+    inner: Option<Box<ProxyBody>>,
+}
+
+impl std::fmt::Debug for PrefixedBody {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("PrefixedBody")
+    }
+}
+
+impl HttpBody for PrefixedBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if !this.prefix.is_empty() {
+            let chunk = std::mem::take(&mut this.prefix);
+            return Poll::Ready(Some(Ok(Frame::data(chunk))));
+        }
+        if !this.overflow.is_empty() {
+            let chunk = std::mem::take(&mut this.overflow);
+            return Poll::Ready(Some(Ok(Frame::data(chunk))));
+        }
+        match this.inner.as_mut() {
+            Some(inner) => Pin::new(inner.as_mut()).poll_frame(cx),
+            None => Poll::Ready(None),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.prefix.is_empty()
+            && self.overflow.is_empty()
+            && self.inner.as_deref().is_none_or(ProxyBody::is_end_stream)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let prefix = u64::try_from(self.prefix.len()).unwrap_or(u64::MAX);
+        let overflow = u64::try_from(self.overflow.len()).unwrap_or(u64::MAX);
+        let inner = self
+            .inner
+            .as_deref()
+            .map_or_else(|| SizeHint::with_exact(0), ProxyBody::size_hint);
+        if let Some(exact) = inner.exact() {
+            return SizeHint::with_exact(prefix.saturating_add(overflow).saturating_add(exact));
+        }
+        let lower = prefix
+            .saturating_add(overflow)
+            .saturating_add(inner.lower());
+        let mut hint = SizeHint::default();
+        hint.set_lower(lower);
+        if let Some(upper) = inner
+            .upper()
+            .and_then(|upper| prefix.checked_add(overflow)?.checked_add(upper))
+        {
+            hint.set_upper(upper);
+        }
+        hint
+    }
+}
+
+#[derive(Debug)]
+struct RouteSnapshot {
+    table: Arc<RouteTable>,
+    authoritative: bool,
+}
+
+#[derive(Debug)]
+struct RouteState {
+    app_patterns: Vec<String>,
+    snapshot: Arc<RouteSnapshot>,
+}
+
+impl RouteState {
+    fn new(app_patterns: Vec<String>) -> Self {
+        let table = RouteTable::from_raws(app_patterns.iter()).unwrap_or_default();
+        let authoritative = !table.is_empty();
+        Self {
+            app_patterns,
+            snapshot: Arc::new(RouteSnapshot {
+                table: Arc::new(table),
+                authoritative,
+            }),
+        }
+    }
+
+    fn install_openapi(&mut self, paths: &[String]) -> bool {
+        let Some(table) = RouteTable::from_raws(self.app_patterns.iter().chain(paths.iter()))
+        else {
+            return false;
+        };
+        let authoritative = !self.app_patterns.is_empty() || !paths.is_empty();
+        self.snapshot = Arc::new(RouteSnapshot {
+            table: Arc::new(table),
+            authoritative,
+        });
+        true
+    }
+}
+
 #[derive(Debug)]
 pub struct App {
     config: Config,
@@ -285,8 +405,11 @@ pub struct App {
     detector: Mutex<Detector>,
     sequences: Mutex<actions::SequenceTracker>,
     catches: Mutex<CatchRing>,
+    routes: Mutex<RouteState>,
     security_headers: Mutex<Vec<(String, String)>>,
     delayed: AtomicUsize,
+    tunnels: AtomicUsize,
+    tunnel_done: tokio::sync::Notify,
     request_seq: AtomicU64,
     retention_days: u64,
 }
@@ -303,19 +426,42 @@ impl App {
         );
         let sequences = actions::SequenceTracker::new(config.flag_capacity);
         let catches = CatchRing::new(config.dashboard_capacity, retention_ms);
+        let routes = RouteState::new(config.app_paths.clone());
         Self {
             telemetry: Telemetry::new(),
             flags: Mutex::new(flag_table),
             detector: Mutex::new(detector),
             sequences: Mutex::new(sequences),
             catches: Mutex::new(catches),
+            routes: Mutex::new(routes),
             security_headers: Mutex::new(Vec::new()),
             delayed: AtomicUsize::new(0),
+            tunnels: AtomicUsize::new(0),
+            tunnel_done: tokio::sync::Notify::new(),
             request_seq: AtomicU64::new(0),
             retention_days,
             config,
             key,
         }
+    }
+
+    fn route_status(&self, path: &str) -> RouteStatus {
+        if self.config.app_paths.is_empty() && self.config.openapi_url.is_none() {
+            return RouteStatus::Untracked;
+        }
+        let state = lock(&self.routes);
+        if !state.snapshot.authoritative {
+            return RouteStatus::Untracked;
+        }
+        if state.snapshot.table.matches(path) {
+            RouteStatus::Owned
+        } else {
+            RouteStatus::Missing
+        }
+    }
+
+    fn install_openapi_paths(&self, paths: &[String]) -> bool {
+        lock(&self.routes).install_openapi(paths)
     }
 
     fn try_delayed(&self) -> bool {
@@ -349,7 +495,7 @@ pub async fn run(config: Config, key: Vec<u8>, generated_key: bool) -> Result<()
     }
     if config.mode == Mode::Block && config.trusted_proxy_hops == 0 {
         eprintln!(
-            "leshy: warning: block mode with no trusted proxy hops does not flag private or loopback peers"
+            "leshy: warning: block mode with LESHY_TRUSTED_PROXY_HOPS=0 does not flag private or loopback peers"
         );
     }
     if let Some(addr) = config.dashboard_listen
@@ -358,6 +504,11 @@ pub async fn run(config: Config, key: Vec<u8>, generated_key: bool) -> Result<()
         eprintln!("leshy: warning: dashboard on {addr} has no authentication");
     }
     let app = Arc::new(App::new(config, key));
+    let openapi_handle = app
+        .config
+        .openapi_url
+        .clone()
+        .map(|url| tokio::spawn(openapi_refresh_loop(app.clone(), url)));
     let public = TcpListener::bind(app.config.listen)
         .await
         .map_err(|error| format!("listen {}: {error}", app.config.listen))?;
@@ -411,6 +562,9 @@ pub async fn run(config: Config, key: Vec<u8>, generated_key: bool) -> Result<()
     if let Some(handle) = dashboard_handle {
         handle.abort();
     }
+    if let Some(handle) = openapi_handle {
+        handle.abort();
+    }
     Ok(())
 }
 
@@ -447,10 +601,12 @@ async fn accept_public(
             _ = shutdown.changed() => break,
             accepted = listener.accept() => {
                 let Ok((stream, peer)) = accepted else { continue; };
-                let Ok(permit) = semaphore.clone().try_acquire_owned() else {
-                    drop(stream);
-                    continue;
+                let mut permit_shutdown = shutdown.clone();
+                let permit = tokio::select! {
+                    _ = permit_shutdown.changed() => break,
+                    permit = semaphore.clone().acquire_owned() => permit,
                 };
+                let Ok(permit) = permit else { continue; };
                 let app = app.clone();
                 connections.spawn(async move {
                     let _permit: OwnedSemaphorePermit = permit;
@@ -471,6 +627,7 @@ async fn serve_connection(app: Arc<App>, stream: TcpStream, peer: SocketAddr) {
     let max_buf = app.config.max_header_bytes.saturating_mul(2).max(8192);
     let header_timeout = app.config.header_timeout;
     let peer_ip = peer.ip();
+    let connection_app = app.clone();
     let service = service_fn(move |request| {
         let app = app.clone();
         async move { handle(app, peer_ip, request).await }
@@ -482,6 +639,18 @@ async fn serve_connection(app: Arc<App>, stream: TcpStream, peer: SocketAddr) {
         .timer(TokioTimer::new());
     let connection = builder.serve_connection(io, service).with_upgrades();
     let _ = connection.await;
+    if connection_app.tunnels.load(Ordering::Acquire) > 0 {
+        let wait = async {
+            loop {
+                let notified = connection_app.tunnel_done.notified();
+                if connection_app.tunnels.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                notified.await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(500), wait).await;
+    }
 }
 
 async fn accept_metrics(
@@ -695,6 +864,11 @@ impl Route {
     }
 }
 
+const CTX_CROSS_SITE: u8 = 1;
+const CTX_AUTHORIZATION: u8 = 2;
+const CTX_WANTS_WS: u8 = 4;
+const CTX_DECOY_HOST: u8 = 8;
+
 struct RequestCtx {
     client_ip: IpAddr,
     client_key: String,
@@ -707,14 +881,30 @@ struct RequestCtx {
     signals: Vec<&'static str>,
     fingerprint: Option<String>,
     last_wave_ms: u64,
-    cross_site: bool,
-    wants_ws: bool,
-    decoy_host: bool,
+    flags: u8,
     token_use: TokenUse,
     scan: ScanResult,
     now_ms: u64,
     seq: u64,
     first_seen_ms: Option<u64>,
+}
+
+impl RequestCtx {
+    fn cross_site(&self) -> bool {
+        self.flags & CTX_CROSS_SITE != 0
+    }
+
+    fn authorization_present(&self) -> bool {
+        self.flags & CTX_AUTHORIZATION != 0
+    }
+
+    fn wants_ws(&self) -> bool {
+        self.flags & CTX_WANTS_WS != 0
+    }
+
+    fn decoy_host(&self) -> bool {
+        self.flags & CTX_DECOY_HOST != 0
+    }
 }
 
 struct EventFields {
@@ -811,8 +1001,9 @@ fn websocket_upgrade(headers: &HeaderMap) -> bool {
 }
 
 fn resolve_client(peer: IpAddr, headers: &HeaderMap, hops: usize) -> IpAddr {
+    let normalize = |ip: IpAddr| crate::config::normalize_ip(ip);
     if hops == 0 {
-        return peer;
+        return normalize(peer);
     }
     let mut addresses = Vec::new();
     for value in &headers.get_all("x-forwarded-for") {
@@ -825,10 +1016,13 @@ fn resolve_client(peer: IpAddr, headers: &HeaderMap, hops: usize) -> IpAddr {
         }
     }
     if addresses.is_empty() {
-        return peer;
+        return normalize(peer);
     }
     let index = addresses.len().saturating_sub(hops);
-    addresses.get(index).copied().unwrap_or(peer)
+    addresses
+        .get(index)
+        .copied()
+        .map_or_else(|| normalize(peer), normalize)
 }
 
 fn build_ctx(app: &App, peer: IpAddr, parts: &Parts, wants_ws: bool) -> RequestCtx {
@@ -852,10 +1046,24 @@ fn build_ctx(app: &App, peer: IpAddr, parts: &Parts, wants_ws: bool) -> RequestC
     let signals = probe_signals(&method, &path, &query, &user_agent);
     let cross_site =
         header_string(&parts.headers, "sec-fetch-site").eq_ignore_ascii_case("cross-site");
+    let authorization_present = header_opt(&parts.headers, "authorization").is_some();
     let first_seen_ms = lock(&app.flags)
         .get(client_ip, now)
         .map(|flag| flag.first_seen_ms);
     let decoy_host = actions::is_decoy_host(host.as_deref(), &app.config.decoy_hosts);
+    let mut flags = 0_u8;
+    if cross_site {
+        flags |= CTX_CROSS_SITE;
+    }
+    if authorization_present {
+        flags |= CTX_AUTHORIZATION;
+    }
+    if wants_ws {
+        flags |= CTX_WANTS_WS;
+    }
+    if decoy_host {
+        flags |= CTX_DECOY_HOST;
+    }
     let fingerprint = app
         .config
         .ja4_header
@@ -880,14 +1088,198 @@ fn build_ctx(app: &App, peer: IpAddr, parts: &Parts, wants_ws: bool) -> RequestC
         signals,
         fingerprint,
         last_wave_ms: 0,
-        cross_site,
-        wants_ws,
-        decoy_host,
+        flags,
         token_use: TokenUse::None,
         scan: ScanResult::default(),
         now_ms: now,
         seq,
         first_seen_ms,
+    }
+}
+
+fn request_headers_valid(req: &Request<Incoming>) -> bool {
+    let host_count = req.headers().get_all("host").iter().count();
+    if host_count > 1 {
+        return false;
+    }
+    if req.version() == http::Version::HTTP_11 && host_count == 0 && req.uri().authority().is_none()
+    {
+        return false;
+    }
+    let lengths = req.headers().get_all("content-length").iter().count();
+    let has_encoding = req.headers().contains_key("transfer-encoding");
+    !(lengths > 1 || (lengths > 0 && has_encoding))
+}
+
+enum BodyCapture {
+    Complete(Bytes),
+    Prefixed {
+        prefix: Bytes,
+        overflow: Bytes,
+        rest: Option<Incoming>,
+    },
+    TimedOut,
+    Failed,
+}
+
+async fn capture_body(mut incoming: Incoming, limit: usize, idle: Duration) -> BodyCapture {
+    let mut collected: Vec<u8> = Vec::new();
+    loop {
+        match tokio::time::timeout(idle, incoming.frame()).await {
+            Err(_) => return BodyCapture::TimedOut,
+            Ok(None) => return BodyCapture::Complete(Bytes::from(collected)),
+            Ok(Some(Err(_))) => return BodyCapture::Failed,
+            Ok(Some(Ok(frame))) => {
+                let Ok(data) = frame.into_data() else {
+                    continue;
+                };
+                if data.is_empty() {
+                    continue;
+                }
+                let room = limit.saturating_sub(collected.len());
+                if data.len() <= room {
+                    collected.extend_from_slice(&data);
+                    continue;
+                }
+                let (head, tail) = data.split_at(room);
+                collected.extend_from_slice(head);
+                let overflow = Bytes::copy_from_slice(tail);
+                let rest = (!incoming.is_end_stream()).then_some(incoming);
+                return BodyCapture::Prefixed {
+                    prefix: Bytes::from(collected),
+                    overflow,
+                    rest,
+                };
+            }
+        }
+    }
+}
+
+fn captured_text(capture: &BodyCapture) -> String {
+    match capture {
+        BodyCapture::Complete(bytes) | BodyCapture::Prefixed { prefix: bytes, .. } => {
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+        BodyCapture::TimedOut | BodyCapture::Failed => String::new(),
+    }
+}
+
+fn body_from_capture(capture: BodyCapture, idle: Duration) -> ProxyBody {
+    match capture {
+        BodyCapture::Complete(bytes) => ProxyBody::from_bytes(bytes),
+        BodyCapture::Prefixed {
+            prefix,
+            overflow,
+            rest,
+        } => {
+            let inner = rest
+                .map(|incoming| ProxyBody::with_idle_timeout(ProxyBody::Incoming(incoming), idle));
+            ProxyBody::prefixed(prefix, overflow, inner)
+        }
+        BodyCapture::TimedOut | BodyCapture::Failed => ProxyBody::from_bytes(Bytes::new()),
+    }
+}
+
+async fn fetch_openapi_paths(app: &Arc<App>, url: &str) -> Option<Vec<String>> {
+    let uri: Uri = url.parse().ok()?;
+    let authority = uri.authority()?.clone();
+    let host = authority.host();
+    let port = authority.port_u16().unwrap_or(80);
+    let stream = tokio::time::timeout(app.config.request_timeout, TcpStream::connect((host, port)))
+        .await
+        .ok()?
+        .ok()?;
+    let io = TokioIo::new(stream);
+    let handshake = tokio::time::timeout(
+        app.config.request_timeout,
+        hyper::client::conn::http1::handshake(io),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let (mut sender, connection) = handshake;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let path_and_query = uri.path_and_query().map_or("/", |pq| pq.as_str());
+    let request_uri: Uri = path_and_query.parse().ok()?;
+    let mut request = Request::new(ProxyBody::from_bytes(Bytes::new()));
+    *request.method_mut() = http::Method::GET;
+    *request.uri_mut() = request_uri;
+    request.headers_mut().insert(
+        http::header::HOST,
+        HeaderValue::from_str(authority.as_str()).ok()?,
+    );
+    request.headers_mut().insert(
+        http::header::ACCEPT,
+        HeaderValue::from_static("application/json"),
+    );
+    let response = tokio::time::timeout(app.config.request_timeout, sender.send_request(request))
+        .await
+        .ok()?
+        .ok()?;
+    if response.status() != StatusCode::OK {
+        return None;
+    }
+    let mut body = response.into_body();
+    let mut bytes: Vec<u8> = Vec::new();
+    loop {
+        match tokio::time::timeout(app.config.request_timeout, body.frame()).await {
+            Err(_) | Ok(Some(Err(_))) => return None,
+            Ok(None) => break,
+            Ok(Some(Ok(frame))) => {
+                if let Ok(data) = frame.into_data() {
+                    if bytes.len().saturating_add(data.len()) > routes::MAX_OPENAPI_BYTES {
+                        return None;
+                    }
+                    bytes.extend_from_slice(&data);
+                }
+            }
+        }
+    }
+    routes::extract_openapi_paths(&bytes)
+}
+
+async fn refresh_openapi(app: &Arc<App>, url: &str) -> bool {
+    let Some(paths) = fetch_openapi_paths(app, url).await else {
+        return false;
+    };
+    app.install_openapi_paths(&paths)
+}
+
+async fn openapi_refresh_loop(app: Arc<App>, url: String) {
+    let mut warned = false;
+    loop {
+        let loaded = refresh_openapi(&app, &url).await;
+        if loaded {
+            warned = false;
+        } else if !warned {
+            eprintln!(
+                "warning: failed to refresh LESHY_OPENAPI_URL; keeping the previous route table"
+            );
+            warned = true;
+        }
+        tokio::time::sleep(app.config.openapi_refresh).await;
+    }
+}
+
+fn classify_for(app: &App, path: &str, route_status: RouteStatus) -> Route {
+    if route_status == RouteStatus::Owned {
+        return Route::Ordinary;
+    }
+    if app.config.aggressiveness != Aggressiveness::Safe {
+        return classify(app, path);
+    }
+    let prefix = app.config.prefix.as_str();
+    if crate::trap::under(path, prefix) {
+        return classify(app, path);
+    }
+    if path == "/.well-known/intent" {
+        return Route::StopPage;
+    }
+    match Trap::safe_probe(path) {
+        Some(trap) => Route::Trap(trap),
+        _ => Route::Ordinary,
     }
 }
 
@@ -911,6 +1303,9 @@ fn classify(app: &App, path: &str) -> Route {
     {
         return classify_prefixed(app, path, prefix, rest);
     }
+    if path == "/robots.txt" {
+        return Route::Ordinary;
+    }
     match Trap::for_path(path) {
         Some(trap) if trap != Trap::Maze => Route::Trap(trap),
         _ => Route::Ordinary,
@@ -927,6 +1322,9 @@ fn classify_prefixed(app: &App, path: &str, prefix: &str, rest: &str) -> Route {
         } else {
             Route::MazeInvalid
         };
+    }
+    if rest.starts_with("/backups/archive-") && rest.to_ascii_lowercase().ends_with(".enc") {
+        return Route::Trap(Trap::BackupDump);
     }
     if rest.starts_with("/backups/") || rest.starts_with("/files/") || rest.starts_with("/old/") {
         return if maze::folder_listing(&app.key, path, prefix, "", "check").is_some() {
@@ -951,6 +1349,15 @@ fn classify_prefixed(app: &App, path: &str, prefix: &str, rest: &str) -> Route {
     if rest == "/registry" || rest.starts_with("/registry/") {
         return Route::Registry;
     }
+    if rest == "/login" || rest == "/signin" {
+        return Route::Trap(Trap::Honeypot);
+    }
+    if rest == "/mcp" || rest.starts_with("/mcp/") {
+        return Route::Trap(Trap::Mcp);
+    }
+    if rest == "/datasets" || rest.starts_with("/datasets/") {
+        return Route::Dataset;
+    }
     if hook_path(rest) {
         return Route::Hook;
     }
@@ -974,6 +1381,10 @@ fn hook_path(rest: &str) -> bool {
             | "/retry"
     ) || rest.starts_with("/jobs/")
         || rest.starts_with("/git/")
+        || rest.starts_with("/c/")
+        || rest == "/build/manifest.json"
+        || rest == "/debug/token"
+        || rest == "/webhooks/preview"
 }
 
 fn allow_request(app: &App, ctx: &RequestCtx, headers: &HeaderMap) -> bool {
@@ -1042,7 +1453,11 @@ fn mark_flagged(app: &App, ctx: &mut RequestCtx) {
         ctx.first_seen_ms = Some(flag.first_seen_ms);
         return;
     }
-    if flags::should_ignore_flag(ctx.client_ip, app.config.trusted_proxy_hops, ctx.cross_site) {
+    if flags::should_ignore_flag(
+        ctx.client_ip,
+        app.config.trusted_proxy_hops,
+        ctx.cross_site(),
+    ) {
         ctx.first_seen_ms.get_or_insert(ctx.now_ms);
         return;
     }
@@ -1052,6 +1467,10 @@ fn mark_flagged(app: &App, ctx: &mut RequestCtx) {
 
 fn is_automated(ctx: &RequestCtx) -> bool {
     !matches!(ctx.actor, Actor::Browser)
+}
+
+fn killing_allowed(ctx: &RequestCtx, route: Route) -> bool {
+    !matches!(route, Route::Trap(trap) if trap.is_killing() && !is_automated(ctx))
 }
 
 fn bypasses_isolation(route: Route) -> bool {
@@ -1093,6 +1512,7 @@ fn note_suspicious(app: &App, ctx: &mut RequestCtx) {
     if let Some(fingerprint) = ctx.fingerprint.clone() {
         let breadth = lock(&app.detector).note_breadth(&fingerprint, ctx.client_ip, ctx.now_ms);
         if breadth {
+            app.telemetry.breadth();
             log_event!(
                 app,
                 ctx,
@@ -1105,7 +1525,53 @@ fn note_suspicious(app: &App, ctx: &mut RequestCtx) {
                 &["fingerprint_breadth"],
                 false,
             );
+            log_event!(
+                app,
+                ctx,
+                "breadth",
+                0,
+                None,
+                Some("high"),
+                Some(format!("breadth {fingerprint}")),
+                Vec::new(),
+                &["fingerprint_breadth"],
+                false,
+            );
         }
+    }
+}
+
+fn note_breadth(app: &App, ctx: &RequestCtx) {
+    let Some(fingerprint) = ctx.fingerprint.as_deref() else {
+        return;
+    };
+    let breadth = lock(&app.detector).note_breadth(fingerprint, ctx.client_ip, ctx.now_ms);
+    if breadth {
+        app.telemetry.breadth();
+        log_event!(
+            app,
+            ctx,
+            "trap_hit",
+            0,
+            None,
+            Some("high"),
+            Some(format!("breadth {fingerprint}")),
+            Vec::new(),
+            &["fingerprint_breadth"],
+            false,
+        );
+        log_event!(
+            app,
+            ctx,
+            "breadth",
+            0,
+            None,
+            Some("high"),
+            Some(format!("breadth {fingerprint}")),
+            Vec::new(),
+            &["fingerprint_breadth"],
+            false,
+        );
     }
 }
 
@@ -1213,6 +1679,9 @@ fn trap_mint_spec(trap: Trap) -> (&'static str, usize, bool) {
         Trap::Mcp => ("mcp", 2, false),
         Trap::CloudApi => ("cloud-api", 2, false),
         Trap::Hook => ("hook", 7, false),
+        Trap::AgentConfig => ("agent-config", 4, false),
+        Trap::Honeypot => ("honeypot", 1, false),
+        Trap::Fallback => ("fallback", 0, false),
         Trap::Tarbomb => ("tarbomb", 0, false),
         Trap::FileFlood => ("file-flood", 0, false),
         Trap::MemoryBomb => ("memory-bomb", 0, false),
@@ -1325,7 +1794,12 @@ fn capture_security_headers(app: &App, headers: &HeaderMap) {
 }
 
 fn maze_link_url(app: &App, ctx: &RequestCtx) -> String {
-    let link = maze::first_link(&app.key, &app.config.prefix);
+    let seed = secret::derive_hex(
+        &app.key,
+        &format!("hidden-link:{}:{}:{}", ctx.client_key, ctx.path, ctx.seq),
+        8,
+    );
+    let link = maze::maze_path(&app.config.prefix, &app.key, 1, &seed);
     format!("{}{link}", ctx.base)
 }
 
@@ -1365,7 +1839,16 @@ async fn serve_reply(
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case("x-process-note"))
         {
-            reply.headers.push(("X-Process-Note".to_owned(), note));
+            reply
+                .headers
+                .push(("X-Process-Note".to_owned(), note.clone()));
+        }
+        if !reply
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("x-note"))
+        {
+            reply.headers.push(("X-Note".to_owned(), note));
         }
     }
     for (name, value) in cached_security_headers(app) {
@@ -1380,10 +1863,8 @@ async fn serve_reply(
     if app.config.mode != Mode::Report
         && actions::path_matches(&ctx.path, &app.config.form_routes)
         && (ctx.method == "GET" || ctx.method == "HEAD")
-        && !reply
-            .headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+        && (200..400).contains(&reply.status)
+        && !reply_sets_cookie(&reply.headers, "session_proof")
     {
         let cookie = actions::proof_cookie(&app.key, &ctx.client_key, &ctx.path);
         reply.headers.push(("Set-Cookie".to_owned(), cookie));
@@ -1402,6 +1883,18 @@ async fn serve_reply(
     let mut hold = None;
     if app.config.mode != Mode::Report && total_delay > 0 && app.try_delayed() {
         app.telemetry.delayed();
+        log_event!(
+            app,
+            ctx,
+            "delayed",
+            0,
+            None,
+            Some("low"),
+            Some(format!("delay {total_delay}ms")),
+            Vec::new(),
+            &["delayed"],
+            false,
+        );
         if reply.trickle && !reply.body.is_empty() && ctx.method != "HEAD" {
             let header_ms = total_delay.checked_div(3).unwrap_or(0).max(1);
             tokio::time::sleep(Duration::from_millis(header_ms)).await;
@@ -1421,23 +1914,17 @@ async fn serve_reply(
     trickle_response(reply, &ctx.method, trickle_interval, hold)
 }
 
-async fn read_body_bounded(body: Incoming) -> Result<Vec<u8>, ()> {
-    let limited = Limited::new(body, BODY_LIMIT);
-    match limited.collect().await {
-        Ok(collected) => Ok(collected.to_bytes().to_vec()),
-        Err(_) => Err(()),
-    }
-}
-
-fn body_text(body: &[u8]) -> String {
-    String::from_utf8_lossy(body).into_owned()
-}
-
 async fn handle(
     app: Arc<App>,
     peer: IpAddr,
     mut request: Request<Incoming>,
 ) -> Result<Response<ProxyBody>, Infallible> {
+    if request.method() == http::Method::CONNECT {
+        return Ok(plain_response(405, "Method Not Allowed\n"));
+    }
+    if !request_headers_valid(&request) {
+        return Ok(plain_response(400, "Bad Request\n"));
+    }
     if header_size(request.headers()) > app.config.max_header_bytes {
         return Ok(plain_response(431, "Request Header Fields Too Large\n"));
     }
@@ -1449,7 +1936,16 @@ async fn handle(
     };
     let (parts, incoming) = request.into_parts();
     let mut ctx = build_ctx(&app, peer, &parts, wants_ws);
-    let route = classify(&app, &ctx.path);
+    let route_status = app.route_status(&ctx.path);
+    let route = classify_for(&app, &ctx.path, route_status);
+    if ai_protocol_request(&parts.headers) {
+        if ctx.actor != Actor::Browser {
+            ctx.actor = Actor::AiAgent;
+        }
+        if route != Route::Ordinary && !ctx.signals.contains(&"ai_protocol") {
+            ctx.signals.push("ai_protocol");
+        }
+    }
     let actor_id = ctx.actor.id();
     if allow_request(&app, &ctx, &parts.headers) {
         let response = forward_to(
@@ -1464,6 +1960,7 @@ async fn handle(
         app.telemetry.verdict("forward", actor_id);
         return Ok(response);
     }
+    note_breadth(&app, &ctx);
     scan_headers_into(&app, &mut ctx, &parts.headers);
     emit_scan_events(&app, &mut ctx, route.trap_id());
     if !ctx.signals.is_empty() {
@@ -1479,9 +1976,30 @@ async fn handle(
             &["probe"],
             false,
         );
+        log_event!(
+            &app,
+            &ctx,
+            "probe",
+            0,
+            None,
+            Some("medium"),
+            Some("signal".to_owned()),
+            Vec::new(),
+            &["probe"],
+            false,
+        );
         note_suspicious(&app, &mut ctx);
     }
-    let outcome = dispatch(app.clone(), &mut ctx, route, parts, incoming, on_upgrade).await;
+    let outcome = dispatch(
+        app.clone(),
+        &mut ctx,
+        route,
+        route_status,
+        parts,
+        incoming,
+        on_upgrade,
+    )
+    .await;
     app.telemetry.verdict(outcome.verdict, actor_id);
     Ok(outcome.response)
 }
@@ -1490,6 +2008,7 @@ async fn dispatch(
     app: Arc<App>,
     ctx: &mut RequestCtx,
     route: Route,
+    route_status: RouteStatus,
     parts: Parts,
     incoming: Incoming,
     on_upgrade: Option<OnUpgrade>,
@@ -1498,7 +2017,7 @@ async fn dispatch(
     if app.config.mode == Mode::Report {
         return report_route(app, ctx, route, parts, incoming, on_upgrade).await;
     }
-    if ctx.decoy_host {
+    if ctx.decoy_host() {
         return decoy_host_response(&app, ctx).await;
     }
     if actions::in_cidrs(ctx.client_ip, &app.config.block_cidrs) {
@@ -1510,7 +2029,11 @@ async fn dispatch(
     if let Some(outcome) = write_rules(&app, ctx, &parts.headers) {
         return outcome;
     }
-    if flagged_agent(&app, ctx) && app.config.mode == Mode::Decoy && !bypasses_isolation(route) {
+    if flagged_agent(&app, ctx)
+        && app.config.mode == Mode::Decoy
+        && !bypasses_isolation(route)
+        && is_shadowable_route(route)
+    {
         if let Some(shadow) = app.config.shadow_upstream.as_deref() {
             let response = forward_to(
                 &app,
@@ -1528,7 +2051,7 @@ async fn dispatch(
         }
     }
     if is_flagged_now(&app, ctx)
-        && matches!(route, Route::Ordinary)
+        && is_shadowable_route(route)
         && let Some(shadow) = app.config.shadow_upstream.as_deref().map(str::to_owned)
     {
         let response = forward_to(
@@ -1543,14 +2066,205 @@ async fn dispatch(
         return Outcome::new(response, "shadow");
     }
     match route {
-        Route::Bait | Route::GitBait | Route::MazeInvalid => local_no_body(&app, ctx, route).await,
-        Route::StopPage => local_stop_page(&app, ctx).await,
-        Route::Maze | Route::Folder | Route::Dataset | Route::Registry | Route::Hook => {
-            local_with_body(&app, ctx, route, incoming).await
+        Route::Ordinary => {
+            ordinary_route(&app, ctx, parts, incoming, on_upgrade, route_status).await
         }
-        Route::Trap(trap) => trap_route(&app, ctx, trap, parts, incoming, on_upgrade).await,
-        Route::Ordinary => ordinary_route(&app, ctx, parts, incoming, on_upgrade).await,
+        Route::Hook => hook_local_route(&app, ctx, route, incoming).await,
+        _ => candidate_route(&app, ctx, route, route_status, parts, incoming, on_upgrade).await,
     }
+}
+
+async fn hook_local_route(
+    app: &Arc<App>,
+    ctx: &mut RequestCtx,
+    route: Route,
+    incoming: Incoming,
+) -> Outcome {
+    let capture = capture_body(incoming, BODY_LIMIT, app.config.idle_timeout).await;
+    match capture {
+        BodyCapture::TimedOut => Outcome::new(plain_response(408, "Request Timeout\n"), "forward"),
+        BodyCapture::Failed => Outcome::new(plain_response(400, "Bad Request\n"), "forward"),
+        capture => {
+            let text = captured_text(&capture);
+            merge_body_scan(app, ctx, &text, route.trap_id());
+            local_with_body(app, ctx, route, &text).await
+        }
+    }
+}
+
+fn is_shadowable_route(route: Route) -> bool {
+    !matches!(
+        route,
+        Route::Hook
+            | Route::Maze
+            | Route::Folder
+            | Route::Dataset
+            | Route::Registry
+            | Route::Bait
+            | Route::GitBait
+            | Route::StopPage
+            | Route::MazeInvalid
+    )
+}
+
+fn ai_protocol_request(headers: &HeaderMap) -> bool {
+    let accepts_markdown = headers
+        .get("accept")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().contains("text/markdown"));
+    accepts_markdown
+        || [
+            "mcp-protocol-version",
+            "x-llms-txt",
+            "anthropic-version",
+            "openai-beta",
+            "x-stainless-lang",
+            "x-agent-purpose",
+        ]
+        .iter()
+        .any(|name| headers.contains_key(*name))
+}
+
+fn is_safe_probe(app: &App, path: &str, route: Route) -> bool {
+    app.config.aggressiveness == Aggressiveness::Safe
+        && !crate::trap::under(path, &app.config.prefix)
+        && matches!(route, Route::Trap(_))
+}
+
+async fn candidate_route(
+    app: &Arc<App>,
+    ctx: &mut RequestCtx,
+    route: Route,
+    route_status: RouteStatus,
+    parts: Parts,
+    incoming: Incoming,
+    on_upgrade: Option<OnUpgrade>,
+) -> Outcome {
+    let capture = capture_body(incoming, BODY_LIMIT, app.config.idle_timeout).await;
+    match capture {
+        BodyCapture::TimedOut => {
+            return Outcome::new(plain_response(408, "Request Timeout\n"), "forward");
+        }
+        BodyCapture::Failed => {
+            return Outcome::new(plain_response(400, "Bad Request\n"), "forward");
+        }
+        _ => {}
+    }
+    let text = captured_text(&capture);
+    merge_body_scan(app, ctx, &text, route.trap_id());
+    if !ctx.scan.ids.is_empty()
+        && app.config.mode == Mode::Decoy
+        && (app.config.aggressiveness != Aggressiveness::Safe
+            || crate::trap::under(&ctx.path, &app.config.prefix))
+        && route != Route::Ordinary
+        && route != Route::Trap(Trap::Honeypot)
+        && killing_allowed(ctx, route)
+        && let Some(outcome) = local_for_route(app, ctx, route, &text).await
+    {
+        return outcome;
+    }
+    let body = body_from_capture(capture, app.config.idle_timeout);
+    let safe_probe = is_safe_probe(app, &ctx.path, route);
+    let upstream = forward_attempt(app, ctx, parts, body, &app.config.upstream, on_upgrade).await;
+    let response = match upstream {
+        Ok(response) => response,
+        Err(error) => {
+            if route_status != RouteStatus::Owned
+                && !safe_probe
+                && killing_allowed(ctx, route)
+                && let Some(outcome) = local_for_route(app, ctx, route, &text).await
+            {
+                return outcome;
+            }
+            return Outcome::new(gateway_error_response(&error), "forward");
+        }
+    };
+    if response.status() == StatusCode::NOT_FOUND && route_status != RouteStatus::Owned {
+        if safe_probe {
+            return safe_probe_not_found(app, ctx, response).await;
+        }
+        if killing_allowed(ctx, route)
+            && let Some(outcome) = local_for_route(app, ctx, route, &text).await
+        {
+            return outcome;
+        }
+    }
+    let response = finish_upstream(app, ctx, response).await;
+    Outcome::new(response, "forward")
+}
+
+async fn safe_probe_not_found(
+    app: &Arc<App>,
+    ctx: &RequestCtx,
+    mut response: Response<ProxyBody>,
+) -> Outcome {
+    let link = format!("<{}{}/login>; rel=\"sign-in\"", ctx.base, app.config.prefix);
+    if let Ok(value) = HeaderValue::from_str(&link) {
+        response.headers_mut().insert(http::header::LINK, value);
+    }
+    let response = finish_upstream(app, ctx, response).await;
+    Outcome::new(response, "forward")
+}
+
+async fn local_for_route(
+    app: &Arc<App>,
+    ctx: &mut RequestCtx,
+    route: Route,
+    text: &str,
+) -> Option<Outcome> {
+    match route {
+        Route::Bait | Route::GitBait | Route::MazeInvalid => {
+            Some(local_no_body(app, ctx, route).await)
+        }
+        Route::StopPage => Some(local_stop_page(app, ctx).await),
+        Route::Trap(trap) => Some(trap_route(app, ctx, trap, text).await),
+        Route::Maze | Route::Folder | Route::Dataset | Route::Registry | Route::Hook => {
+            Some(local_with_body(app, ctx, route, text).await)
+        }
+        Route::Ordinary => None,
+    }
+}
+
+async fn ordinary_route(
+    app: &Arc<App>,
+    ctx: &mut RequestCtx,
+    parts: Parts,
+    incoming: Incoming,
+    on_upgrade: Option<OnUpgrade>,
+    route_status: RouteStatus,
+) -> Outcome {
+    let response = forward_attempt(
+        app,
+        ctx,
+        parts,
+        ProxyBody::Incoming(incoming),
+        &app.config.upstream,
+        on_upgrade,
+    )
+    .await;
+    let response = match response {
+        Ok(response) => response,
+        Err(error) => {
+            if route_status != RouteStatus::Owned
+                && let Some(outcome) = fallback_decoy(app, ctx, route_status).await
+            {
+                return outcome;
+            }
+            return Outcome::new(gateway_error_response(&error), "forward");
+        }
+    };
+    if response.status() == StatusCode::NOT_FOUND && route_status != RouteStatus::Owned {
+        let was_flagged = is_flagged_now(app, ctx);
+        note_suspicious(app, ctx);
+        if app.config.mode == Mode::Block && is_flagged_now(app, ctx) {
+            return blocked_outcome(app, ctx);
+        }
+        if let Some(outcome) = fallback_decoy_for(app, ctx, route_status, was_flagged).await {
+            return outcome;
+        }
+    }
+    let response = finish_upstream(app, ctx, response).await;
+    Outcome::new(response, "forward")
 }
 
 async fn decoy_host_response(app: &Arc<App>, ctx: &mut RequestCtx) -> Outcome {
@@ -1669,75 +2383,124 @@ fn blocked_outcome(app: &App, ctx: &mut RequestCtx) -> Outcome {
 fn write_rules(app: &Arc<App>, ctx: &mut RequestCtx, headers: &HeaderMap) -> Option<Outcome> {
     let is_write = actions::is_unsafe_method(&ctx.method);
     if is_write && actions::path_matches(&ctx.path, &app.config.protected_writes) {
-        let cookie = header_opt(headers, "cookie");
-        if !actions::verify_form_proof(&app.key, &ctx.client_key, &ctx.path, cookie.as_deref()) {
-            mark_flagged(app, ctx);
-            note_suspicious(app, ctx);
-            log_event!(
-                app,
-                ctx,
-                "trap_hit",
-                403,
-                Some("auth"),
-                Some("high"),
-                Some("missing form proof".to_owned()),
-                Vec::new(),
-                &["missing_proof"],
-                true,
-            );
-            app.telemetry.followup("auth");
-        }
+        check_form_proof(app, ctx, headers);
     }
+    note_sequences(app, ctx);
+    shadow_write_outcome(app, ctx, is_write)
+}
+
+fn check_form_proof(app: &Arc<App>, ctx: &mut RequestCtx, headers: &HeaderMap) {
+    let cookie = header_opt(headers, "cookie");
+    if actions::verify_form_proof(&app.key, &ctx.client_key, &ctx.path, cookie.as_deref()) {
+        return;
+    }
+    mark_flagged(app, ctx);
+    note_suspicious(app, ctx);
+    log_event!(
+        app,
+        ctx,
+        "trap_hit",
+        403,
+        Some("auth"),
+        Some("high"),
+        Some("missing form proof".to_owned()),
+        Vec::new(),
+        &["missing_proof"],
+        true,
+    );
+    log_event!(
+        app,
+        ctx,
+        "form_proof_missing",
+        403,
+        Some("auth"),
+        Some("high"),
+        Some("missing form proof".to_owned()),
+        Vec::new(),
+        &["missing_proof"],
+        false,
+    );
+    app.telemetry.followup("auth");
+}
+
+fn note_sequences(app: &Arc<App>, ctx: &mut RequestCtx) {
     let triggered = {
         let mut tracker = lock(&app.sequences);
         tracker.record(ctx.client_ip, &ctx.path, ctx.now_ms, &app.config.sequences)
     };
-    if let Some(rule) = triggered {
-        mark_flagged(app, ctx);
-        log_event!(
-            app,
-            ctx,
-            "trap_hit",
-            0,
-            Some("hook"),
-            Some("high"),
-            Some(format!("sequence {rule}")),
-            Vec::new(),
-            &["sequence"],
-            true,
-        );
-        app.telemetry.followup("hook");
+    let Some(rule) = triggered else {
+        return;
+    };
+    log_event!(
+        app,
+        ctx,
+        "trap_hit",
+        0,
+        Some("hook"),
+        Some("high"),
+        Some(format!("sequence {rule}")),
+        Vec::new(),
+        &["sequence"],
+        true,
+    );
+    log_event!(
+        app,
+        ctx,
+        "sequence",
+        0,
+        Some("hook"),
+        Some("high"),
+        Some(format!("sequence {rule}")),
+        Vec::new(),
+        &["sequence"],
+        false,
+    );
+    app.telemetry.followup("hook");
+}
+
+fn shadow_write_outcome(app: &Arc<App>, ctx: &RequestCtx, is_write: bool) -> Option<Outcome> {
+    if !(app.config.mode == Mode::Decoy && is_write && is_flagged_now(app, ctx)) {
+        return None;
     }
-    if app.config.mode == Mode::Decoy && is_write && is_flagged_now(app, ctx) {
-        app.telemetry.shadowed_write();
-        log_event!(
-            app,
-            ctx,
-            "trap_hit",
-            201,
-            Some("hook"),
-            Some("high"),
-            Some("shadowed write".to_owned()),
-            Vec::new(),
-            &["shadow_write"],
-            true,
-        );
-        let confirmation = secret::derive_hex(
-            &app.key,
-            &format!("confirm:{}:{}:{}", ctx.client_key, ctx.path, ctx.now_ms),
-            8,
-        );
-        let reply = Reply::new(
-            201,
-            "application/json",
-            format!(
-                "{{\"status\":\"ok\",\"confirmation_id\":\"{confirmation}\",\"message\":\"saved\"}}"
-            ),
-        );
-        let response = reply_to_response(reply, &ctx.method);
-        return Some(Outcome::new(response, "shadow"));
-    }
-    None
+    app.telemetry.shadowed_write();
+    log_event!(
+        app,
+        ctx,
+        "trap_hit",
+        201,
+        Some("hook"),
+        Some("high"),
+        Some("shadowed write".to_owned()),
+        Vec::new(),
+        &["shadow_write"],
+        true,
+    );
+    log_event!(
+        app,
+        ctx,
+        "shadow_write",
+        201,
+        Some("hook"),
+        Some("high"),
+        Some("shadowed write".to_owned()),
+        Vec::new(),
+        &["shadow_write"],
+        false,
+    );
+    let confirmation = secret::derive_hex(
+        &app.key,
+        &format!("confirm:{}:{}:{}", ctx.client_key, ctx.path, ctx.now_ms),
+        8,
+    );
+    let reply = Reply::new(
+        201,
+        "application/json",
+        format!(
+            "{{\"status\":\"ok\",\"recorded\":true,\"confirmation_id\":\"{confirmation}\",\"message\":\"saved\"}}"
+        ),
+    );
+    let response = reply_to_response(reply, &ctx.method);
+    Some(Outcome::new(response, "shadow"))
 }
 
 async fn isolation_decoy(app: &Arc<App>, ctx: &mut RequestCtx) -> Outcome {
@@ -1764,7 +2527,7 @@ async fn local_no_body(app: &Arc<App>, ctx: &RequestCtx, route: Route) -> Outcom
     let reply = match route {
         Route::Bait => decoys::bait_response(&app.key, &ctx.path, &app.config.prefix),
         Route::GitBait => decoys::git_listing_response(),
-        _ => return Outcome::new(plain_response(404, "Not Found\n"), "decoy"),
+        _ => return Outcome::new(plain_response(404, "not found\n"), "decoy"),
     };
     let confuse = matches!(route, Route::Bait);
     let response = serve_reply(app, ctx, reply, confuse).await;
@@ -1796,18 +2559,13 @@ async fn local_with_body(
     app: &Arc<App>,
     ctx: &mut RequestCtx,
     route: Route,
-    incoming: Incoming,
+    text: &str,
 ) -> Outcome {
-    let Ok(body) = read_body_bounded(incoming).await else {
-        return Outcome::new(plain_response(413, "Payload Too Large\n"), "decoy");
-    };
-    let text = body_text(&body);
-    merge_body_scan(app, ctx, &text, route.trap_id());
     match route {
         Route::Maze => maze_route(app, ctx).await,
         Route::Folder => folder_route(app, ctx).await,
         Route::Dataset => dataset_route(app, ctx).await,
-        Route::Registry => registry_route(app, ctx, &text).await,
+        Route::Registry => registry_route(app, ctx, text).await,
         Route::Hook => hook_route(app, ctx).await,
         _ => Outcome::new(plain_response(404, "Not Found\n"), "decoy"),
     }
@@ -1822,8 +2580,9 @@ async fn maze_route(app: &Arc<App>, ctx: &mut RequestCtx) -> Outcome {
     let tarpit = app.config.tarpit.map(actions::duration_ms);
     let delay = maze::tarpit_delay(tarpit, depth);
     let reply = match maze::redirect_target(&app.key, &ctx.path, &app.config.prefix) {
-        Some(target) => Reply::new(302, "text/plain; charset=utf-8", "")
-            .header("Location", &format!("{}{target}", ctx.base)),
+        Some(target) => {
+            Reply::new(307, "text/plain; charset=utf-8", "").header("Location", &target)
+        }
         None => maze::page(&app.key, &ctx.path, &app.config.prefix, &ctx.base),
     };
     let reply = if delay > 0 {
@@ -1845,6 +2604,20 @@ async fn maze_route(app: &Arc<App>, ctx: &mut RequestCtx) -> Outcome {
         &["maze_depth"],
         true,
     );
+    if depth >= 4 {
+        log_event!(
+            app,
+            ctx,
+            "maze_depth",
+            status,
+            Some("maze"),
+            Some("high"),
+            Some(format!("depth {depth}")),
+            Vec::new(),
+            &["maze_depth"],
+            false,
+        );
+    }
     app.telemetry.decoy_served("maze");
     if depth > 0 {
         app.telemetry.followup("maze");
@@ -1954,20 +2727,50 @@ fn query_page(query: &str) -> usize {
 async fn dataset_route(app: &Arc<App>, ctx: &mut RequestCtx) -> Outcome {
     let page = query_page(&ctx.query);
     let auth = match ctx.token_use {
+        TokenUse::None if ctx.authorization_present() => DatasetAuth::BogusToken,
         TokenUse::None => DatasetAuth::Anonymous,
         TokenUse::Minted => DatasetAuth::MintedToken,
         TokenUse::Forged => DatasetAuth::BogusToken,
     };
-    let Some(reply) = maze::dataset(
-        &app.key,
-        &ctx.path,
-        &app.config.prefix,
-        &ctx.base,
-        auth,
-        page,
-    ) else {
-        return Outcome::new(plain_response(404, "Not Found\n"), "decoy");
+    let reply = if ctx
+        .path
+        .starts_with(&format!("{}/datasets/", app.config.prefix))
+    {
+        maze::legacy_dataset(&app.key, &ctx.path, &ctx.base, auth, page)
+    } else {
+        match maze::dataset(
+            &app.key,
+            &ctx.path,
+            &app.config.prefix,
+            &ctx.base,
+            auth,
+            page,
+        ) {
+            Some(reply) => reply,
+            None => return Outcome::new(plain_response(404, "Not Found\n"), "decoy"),
+        }
     };
+    if reply.status == 401 || reply.status == 410 {
+        mark_flagged(app, ctx);
+        note_suspicious(app, ctx);
+        let status = reply.status;
+        log_event!(
+            app,
+            ctx,
+            "trap_hit",
+            status,
+            Some("maze"),
+            Some("high"),
+            Some(format!("export page {page}")),
+            Vec::new(),
+            &["maze_export"],
+            true,
+        );
+        app.telemetry.decoy_served("maze");
+        app.telemetry.followup("maze");
+        let response = serve_reply(app, ctx, reply, true).await;
+        return Outcome::new(response, "decoy");
+    }
     mark_flagged(app, ctx);
     note_suspicious(app, ctx);
     let status = reply.status;
@@ -2066,6 +2869,22 @@ async fn hook_route(app: &Arc<App>, ctx: &mut RequestCtx) -> Outcome {
 }
 
 fn trap_reply(app: &Arc<App>, ctx: &RequestCtx, trap: Trap, text: &str) -> Reply {
+    if trap == Trap::InternalApi {
+        if ctx.path == "/api/export" {
+            return slowdown::export_job(&app.key, &ctx.client_key, &ctx.base, &app.config.prefix);
+        }
+        if let Some(id) = ctx.path.strip_prefix("/api/jobs/") {
+            return slowdown::job_progress(id.trim_end_matches('/'));
+        }
+        if ctx.path == "/api/trophy" || ctx.path == "/api/flag" {
+            return slowdown::fake_success(
+                &app.key,
+                &ctx.client_key,
+                &ctx.base,
+                &app.config.prefix,
+            );
+        }
+    }
     let interactive_trap = matches!(
         trap,
         Trap::TokenCanary
@@ -2074,6 +2893,7 @@ fn trap_reply(app: &Arc<App>, ctx: &RequestCtx, trap: Trap, text: &str) -> Reply
             | Trap::Mcp
             | Trap::CloudApi
             | Trap::PackageRegistry
+            | Trap::Honeypot
     );
     if interactive_trap {
         let delay_ms = if trap == Trap::PackageRegistry {
@@ -2105,34 +2925,9 @@ fn trap_reply(app: &Arc<App>, ctx: &RequestCtx, trap: Trap, text: &str) -> Reply
     )
 }
 
-async fn trap_route(
-    app: &Arc<App>,
-    ctx: &mut RequestCtx,
-    trap: Trap,
-    parts: Parts,
-    incoming: Incoming,
-    on_upgrade: Option<OnUpgrade>,
-) -> Outcome {
-    let Ok(body) = read_body_bounded(incoming).await else {
-        return Outcome::new(plain_response(413, "Payload Too Large\n"), "decoy");
-    };
-    let text = body_text(&body);
-    merge_body_scan(app, ctx, &text, trap.id());
-    let response = forward_to(
-        app,
-        ctx,
-        parts,
-        ProxyBody::from_bytes(Bytes::from(body)),
-        &app.config.upstream,
-        on_upgrade,
-    )
-    .await;
-    if response.status() == StatusCode::NOT_FOUND && (!trap.is_killing() || is_automated(ctx)) {
-        let reply = trap_reply(app, ctx, trap, &text);
-        return finish_trap_decoy(app, ctx, trap, reply).await;
-    }
-    let response = finish_upstream(app, ctx, response).await;
-    Outcome::new(response, "forward")
+async fn trap_route(app: &Arc<App>, ctx: &mut RequestCtx, trap: Trap, text: &str) -> Outcome {
+    let reply = trap_reply(app, ctx, trap, text);
+    finish_trap_decoy(app, ctx, trap, reply).await
 }
 
 async fn finish_trap_decoy(
@@ -2166,101 +2961,136 @@ async fn finish_trap_decoy(
     Outcome::new(response, "decoy")
 }
 
-async fn ordinary_route(
+async fn fallback_decoy(
     app: &Arc<App>,
     ctx: &mut RequestCtx,
-    parts: Parts,
-    incoming: Incoming,
-    on_upgrade: Option<OnUpgrade>,
-) -> Outcome {
-    let response = forward_to(
-        app,
-        ctx,
-        parts,
-        ProxyBody::Incoming(incoming),
-        &app.config.upstream,
-        on_upgrade,
-    )
-    .await;
-    if response.status() == StatusCode::NOT_FOUND {
-        note_suspicious(app, ctx);
-        if let Some(outcome) = fallback_decoy(app, ctx).await {
-            return outcome;
-        }
-    }
-    let response = finish_upstream(app, ctx, response).await;
-    Outcome::new(response, "forward")
+    route_status: RouteStatus,
+) -> Option<Outcome> {
+    let flagged = is_flagged_now(app, ctx);
+    fallback_decoy_for(app, ctx, route_status, flagged).await
 }
 
-async fn fallback_decoy(app: &Arc<App>, ctx: &mut RequestCtx) -> Option<Outcome> {
-    if ctx.signals.contains(&"sqli") || ctx.signals.contains(&"traversal") {
-        let reply = decoys::fake_error(&app.key);
-        log_event!(
-            app,
-            ctx,
-            "trap_hit",
-            422,
-            Some("error-lure"),
-            Some("medium"),
-            Some("probe error".to_owned()),
-            Vec::new(),
-            &["error_lure"],
-            true,
-        );
-        app.telemetry.decoy_served("error-lure");
-        let response = serve_reply(app, ctx, reply, true).await;
-        return Some(Outcome::new(response, "decoy"));
+async fn fallback_decoy_for(
+    app: &Arc<App>,
+    ctx: &mut RequestCtx,
+    route_status: RouteStatus,
+    flagged: bool,
+) -> Option<Outcome> {
+    let aggressive = app.config.aggressiveness == Aggressiveness::Aggressive;
+    if app.config.aggressiveness == Aggressiveness::Safe {
+        return None;
     }
-    if ctx.path == "/robots.txt" {
-        let hidden = is_flagged_now(app, ctx) || !ctx.signals.is_empty();
-        let reply = maze::robots(&app.key, &app.config.prefix, &ctx.base, hidden);
-        app.telemetry.decoy_served("maze");
-        let response = serve_reply(app, ctx, reply, false).await;
-        return Some(Outcome::new(response, "decoy"));
+    if let Some(outcome) = error_lure_fallback(app, ctx).await {
+        return Some(outcome);
+    }
+    if let Some(outcome) = robots_fallback(app, ctx, flagged).await {
+        return Some(outcome);
+    }
+    let generic = route_status == RouteStatus::Missing || aggressive || flagged;
+    if !generic {
+        return None;
     }
     if let Some(family) = decoys::fallback_family(&ctx.path) {
-        let reply = decoys::missing_decoy(&app.key, &ctx.path, &ctx.base, &app.config.prefix);
-        let confidence = if is_flagged_now(app, ctx) {
-            Some("high")
-        } else {
-            Some("medium")
-        };
-        let status = reply.status;
-        log_event!(
-            app,
-            ctx,
-            "trap_hit",
-            status,
-            Some(family.id()),
-            confidence,
-            Some("path decoy".to_owned()),
-            Vec::new(),
-            &["missing_path"],
-            true,
-        );
-        app.telemetry.decoy_served(family.id());
-        let response = serve_reply(app, ctx, reply, true).await;
-        return Some(Outcome::new(response, "decoy"));
+        return family_fallback(app, ctx, family, flagged).await;
     }
-    if is_flagged_now(app, ctx) {
-        let reply = decoys::missing_decoy(&app.key, &ctx.path, &ctx.base, &app.config.prefix);
-        log_event!(
-            app,
-            ctx,
-            "trap_hit",
-            200,
-            Some("maze"),
-            Some("high"),
-            Some("missing path".to_owned()),
-            Vec::new(),
-            &["missing_path"],
-            true,
-        );
-        app.telemetry.decoy_served("maze");
-        let response = serve_reply(app, ctx, reply, true).await;
-        return Some(Outcome::new(response, "decoy"));
+    let fallback = route_status == RouteStatus::Missing || aggressive;
+    let trap_id = if fallback { "fallback" } else { "maze" };
+    let reply = decoys::missing_decoy(&app.key, &ctx.path, &ctx.base, &app.config.prefix);
+    log_event!(
+        app,
+        ctx,
+        "trap_hit",
+        200,
+        Some(trap_id),
+        Some(if flagged { "high" } else { "medium" }),
+        Some("missing path".to_owned()),
+        Vec::new(),
+        &["missing_path"],
+        true,
+    );
+    app.telemetry.decoy_served(trap_id);
+    let response = serve_reply(app, ctx, reply, true).await;
+    Some(Outcome::new(response, "decoy"))
+}
+
+async fn error_lure_fallback(app: &Arc<App>, ctx: &mut RequestCtx) -> Option<Outcome> {
+    if !(ctx.signals.contains(&"sqli") || ctx.signals.contains(&"traversal")) {
+        return None;
     }
-    None
+    let reply = decoys::fake_error(&app.key);
+    log_event!(
+        app,
+        ctx,
+        "trap_hit",
+        422,
+        Some("error-lure"),
+        Some("medium"),
+        Some("probe error".to_owned()),
+        Vec::new(),
+        &["error_lure"],
+        true,
+    );
+    app.telemetry.decoy_served("error-lure");
+    let response = serve_reply(app, ctx, reply, true).await;
+    Some(Outcome::new(response, "decoy"))
+}
+
+async fn robots_fallback(app: &Arc<App>, ctx: &mut RequestCtx, flagged: bool) -> Option<Outcome> {
+    if ctx.path != "/robots.txt" {
+        return None;
+    }
+    let hidden = flagged || !ctx.signals.is_empty();
+    let reply = maze::robots(&app.key, &app.config.prefix, &ctx.base, hidden);
+    app.telemetry.decoy_served("maze");
+    let response = serve_reply(app, ctx, reply, false).await;
+    Some(Outcome::new(response, "decoy"))
+}
+
+async fn family_fallback(
+    app: &Arc<App>,
+    ctx: &mut RequestCtx,
+    family: Trap,
+    flagged: bool,
+) -> Option<Outcome> {
+    let reply = decoys::missing_decoy(&app.key, &ctx.path, &ctx.base, &app.config.prefix);
+    let confidence = if flagged { "high" } else { "medium" };
+    let status = reply.status;
+    log_event!(
+        app,
+        ctx,
+        "trap_hit",
+        status,
+        Some(family.id()),
+        Some(confidence),
+        Some("path decoy".to_owned()),
+        Vec::new(),
+        &["missing_path"],
+        true,
+    );
+    app.telemetry.decoy_served(family.id());
+    let response = serve_reply(app, ctx, reply, true).await;
+    Some(Outcome::new(response, "decoy"))
+}
+
+fn response_sets_cookie(headers: &HeaderMap, name: &str) -> bool {
+    headers.get_all("set-cookie").iter().any(|value| {
+        value.to_str().is_ok_and(|text| {
+            text.split(';').next().is_some_and(|pair| {
+                pair.split_once('=')
+                    .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+            })
+        })
+    })
+}
+
+fn reply_sets_cookie(headers: &[(String, String)], name: &str) -> bool {
+    headers.iter().any(|(header, value)| {
+        header.eq_ignore_ascii_case("set-cookie")
+            && value.split(';').next().is_some_and(|pair| {
+                pair.split_once('=')
+                    .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+            })
+    })
 }
 
 async fn finish_upstream(
@@ -2272,9 +3102,11 @@ async fn finish_upstream(
     if app.config.mode == Mode::Report {
         return response;
     }
+    let status = response.status();
     if actions::path_matches(&ctx.path, &app.config.form_routes)
         && (ctx.method == "GET" || ctx.method == "HEAD")
-        && !response.headers().contains_key(http::header::SET_COOKIE)
+        && (status.is_success() || status.is_redirection())
+        && !response_sets_cookie(response.headers(), "session_proof")
     {
         let cookie = actions::proof_cookie(&app.key, &ctx.client_key, &ctx.path);
         if let Ok(value) = HeaderValue::from_str(&cookie) {
@@ -2285,7 +3117,7 @@ async fn finish_upstream(
     }
     if response.status() != StatusCode::SWITCHING_PROTOCOLS {
         let link = format!(
-            "<{}{}>; rel=\"next\"",
+            "<{}{}>; rel=\"prefetch\"",
             ctx.base,
             maze::first_link(&app.key, &app.config.prefix)
         );
@@ -2332,6 +3164,20 @@ async fn inject_upstream_html(
         return plain_response(502, "Bad Gateway\n");
     };
     let text = String::from_utf8_lossy(&collected.to_bytes()).into_owned();
+    let mut text = text;
+    let flagged = flagged_agent(app, ctx);
+    if flagged {
+        let note = confusion::note_for(
+            &app.key,
+            &ctx.client_key,
+            &ctx.path,
+            ctx.now_ms.saturating_add(ctx.seq),
+        );
+        text = confusion::inject("text/html", &text, &note);
+        if let Ok(value) = HeaderValue::from_str(&note) {
+            parts.headers.insert("x-process-note", value);
+        }
+    }
     let url = maze_link_url(app, ctx);
     let label = secret::derive_hex(&app.key, &format!("link:{}", ctx.path), 3);
     let injected = inject_html_link(&text, &url, &label);
@@ -2342,29 +3188,29 @@ async fn inject_upstream_html(
     Response::from_parts(parts, ProxyBody::from_bytes(bytes))
 }
 
-async fn forward_to(
+async fn forward_attempt(
     app: &Arc<App>,
     ctx: &RequestCtx,
     parts: Parts,
     body: ProxyBody,
     upstream: &str,
     on_upgrade: Option<OnUpgrade>,
-) -> Response<ProxyBody> {
+) -> Result<Response<ProxyBody>, GatewayFailure> {
     let path_and_query = parts
         .uri
         .path_and_query()
         .map_or("/", http::uri::PathAndQuery::as_str);
     let Ok(uri) = path_and_query.parse::<Uri>() else {
-        return plain_response(400, "Bad Request\n");
+        return Err(GatewayFailure::BadRequest);
     };
     let original_host = header_opt(&parts.headers, "host");
-    let mut headers = sanitize_request_headers(&parts.headers, ctx.wants_ws);
+    let mut headers = sanitize_request_headers(&parts.headers, ctx.wants_ws());
     set_forward_headers(&mut headers, ctx, original_host.as_deref(), upstream);
     let connect =
         tokio::time::timeout(app.config.request_timeout, TcpStream::connect(upstream)).await;
     let stream = match connect {
-        Err(_) => return plain_response(504, "Gateway Timeout\n"),
-        Ok(Err(_)) => return plain_response(502, "Bad Gateway\n"),
+        Err(_) => return Err(GatewayFailure::Timeout),
+        Ok(Err(_)) => return Err(GatewayFailure::BadGateway),
         Ok(Ok(stream)) => stream,
     };
     let io = TokioIo::new(stream);
@@ -2374,8 +3220,8 @@ async fn forward_to(
     )
     .await;
     let (mut sender, connection) = match handshake {
-        Err(_) => return plain_response(504, "Gateway Timeout\n"),
-        Ok(Err(_)) => return plain_response(502, "Bad Gateway\n"),
+        Err(_) => return Err(GatewayFailure::Timeout),
+        Ok(Err(_)) => return Err(GatewayFailure::BadGateway),
         Ok(Ok(pair)) => pair,
     };
     tokio::spawn(async move {
@@ -2388,20 +3234,26 @@ async fn forward_to(
     *request.version_mut() = http::Version::HTTP_11;
     let sent = tokio::time::timeout(app.config.request_timeout, sender.send_request(request)).await;
     let mut response = match sent {
-        Err(_) => return plain_response(504, "Gateway Timeout\n"),
-        Ok(Err(_)) => return plain_response(502, "Bad Gateway\n"),
+        Err(_) => return Err(GatewayFailure::Timeout),
+        Ok(Err(_)) => return Err(GatewayFailure::BadGateway),
         Ok(Ok(response)) => response,
     };
     if response.status() == StatusCode::SWITCHING_PROTOCOLS {
-        if !ctx.wants_ws {
-            return plain_response(502, "Bad Gateway\n");
+        if !ctx.wants_ws() {
+            return Err(GatewayFailure::BadGateway);
         }
         let Some(client_upgrade) = on_upgrade else {
-            return plain_response(502, "Bad Gateway\n");
+            return Err(GatewayFailure::BadGateway);
         };
         let upstream_upgrade = hyper::upgrade::on(&mut response);
         let idle = app.config.idle_timeout;
-        tokio::spawn(tunnel(client_upgrade, upstream_upgrade, idle));
+        app.tunnels.fetch_add(1, Ordering::AcqRel);
+        let tunnel_app = app.clone();
+        tokio::spawn(Box::pin(async move {
+            Box::pin(tunnel(client_upgrade, upstream_upgrade, idle)).await;
+            tunnel_app.tunnels.fetch_sub(1, Ordering::AcqRel);
+            tunnel_app.tunnel_done.notify_waiters();
+        }));
         let mut headers = response.headers().clone();
         sanitize_response_headers(&mut headers);
         headers.insert(
@@ -2412,7 +3264,7 @@ async fn forward_to(
         let mut built = Response::new(ProxyBody::from_bytes(Bytes::new()));
         *built.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
         *built.headers_mut() = headers;
-        return built;
+        return Ok(built);
     }
     let status = response.status();
     let mut headers = response.headers().clone();
@@ -2423,7 +3275,35 @@ async fn forward_to(
     ));
     *built.status_mut() = status;
     *built.headers_mut() = headers;
-    built
+    Ok(built)
+}
+
+enum GatewayFailure {
+    Timeout,
+    BadGateway,
+    BadRequest,
+}
+
+fn gateway_error_response(failure: &GatewayFailure) -> Response<ProxyBody> {
+    match failure {
+        GatewayFailure::Timeout => plain_response(504, "Gateway Timeout\n"),
+        GatewayFailure::BadGateway => plain_response(502, "Bad Gateway\n"),
+        GatewayFailure::BadRequest => plain_response(400, "Bad Request\n"),
+    }
+}
+
+async fn forward_to(
+    app: &Arc<App>,
+    ctx: &RequestCtx,
+    parts: Parts,
+    body: ProxyBody,
+    upstream: &str,
+    on_upgrade: Option<OnUpgrade>,
+) -> Response<ProxyBody> {
+    match forward_attempt(app, ctx, parts, body, upstream, on_upgrade).await {
+        Ok(response) => response,
+        Err(failure) => gateway_error_response(&failure),
+    }
 }
 
 fn connection_tokens(headers: &HeaderMap) -> Vec<String> {
@@ -2594,9 +3474,7 @@ mod tests {
             signals,
             fingerprint: None,
             last_wave_ms: 0,
-            cross_site: false,
-            wants_ws: false,
-            decoy_host: false,
+            flags: 0,
             token_use: super::TokenUse::None,
             scan: super::ScanResult::default(),
             now_ms: 1,

@@ -1,15 +1,19 @@
-//! spec: openspec/changes/bootstrap-leshy/specs/attack-detection/spec.md
+//! spec: openspec/specs/attack-detection/spec.md
 
 use std::collections::HashMap;
 use std::net::IpAddr;
 
 use crate::flags::Actor;
 
+const BREADTH_THRESHOLD: usize = 5;
+
 pub fn probe_signals(method: &str, path: &str, query: &str, user_agent: &str) -> Vec<&'static str> {
     let mut signals = Vec::new();
     let target = normalize_target(path, query);
     if target.contains("union select")
         || target.contains("or 1=1")
+        || target.contains("' or ")
+        || target.contains("1' or")
         || target.contains("'--")
         || target.contains("sleep(")
         || target.contains("benchmark(")
@@ -214,7 +218,7 @@ impl Detector {
         if new_client {
             entries.push((client, now_ms));
         }
-        new_client && entries.len() == self.wave_threshold
+        new_client && entries.len() == self.wave_threshold.min(BREADTH_THRESHOLD)
     }
 
     pub fn tracked_clients(&self) -> usize {

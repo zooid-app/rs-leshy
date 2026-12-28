@@ -1,4 +1,4 @@
-//! spec: openspec/changes/bootstrap-leshy/specs/response-actions/spec.md
+//! spec: openspec/specs/response-actions/spec.md
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -33,8 +33,8 @@ pub fn is_unsafe_method(method: &str) -> bool {
     matches!(method, "POST" | "PUT" | "PATCH" | "DELETE")
 }
 
-pub fn mint_form_proof(key: &[u8], client: &str, path: &str) -> String {
-    crate::secret::derive_hex(key, &format!("form:{client}:{path}"), 16)
+pub fn mint_form_proof(key: &[u8], client: &str, _path: &str) -> String {
+    crate::secret::derive_hex(key, &format!("form:{client}"), 16)
 }
 
 pub fn verify_form_proof(key: &[u8], client: &str, path: &str, provided: Option<&str>) -> bool {

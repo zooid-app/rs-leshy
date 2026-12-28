@@ -1,4 +1,4 @@
-//! spec: openspec/changes/bootstrap-leshy/specs/interactive-traps/spec.md
+//! spec: openspec/specs/interactive-traps/spec.md
 
 use crate::reply::Reply;
 use crate::secret::{derive_hex, jwt_value, token_value, weak_jwt_value};
@@ -49,8 +49,49 @@ pub fn respond(request: InteractiveRequest<'_>) -> Reply {
         crate::trap::Trap::PackageRegistry => {
             registry(key, path, token_use, base, client, delay_ms, prefix)
         }
+        crate::trap::Trap::Honeypot => honeypot(key, method, client, base, prefix),
         _ => Reply::new(404, "application/json", "{\"error\":\"not_found\"}"),
     }
+}
+
+fn story_name(key: &[u8]) -> &'static str {
+    const ORGS: [&str; 8] = [
+        "northgate",
+        "lumenworks",
+        "fernhill",
+        "silverline",
+        "redwood",
+        "bluepeak",
+        "kestrel",
+        "orchard",
+    ];
+    let material = derive_hex(key, "story-org", 2);
+    let value = u8::from_str_radix(&material, 16).unwrap_or(0);
+    let index = usize::from(value).checked_rem(ORGS.len()).unwrap_or(0);
+    ORGS.get(index).copied().unwrap_or("internal")
+}
+
+fn honeypot(key: &[u8], method: &str, client: &str, base: &str, prefix: &str) -> Reply {
+    let org = story_name(key);
+    if method == "GET" || method == "HEAD" {
+        let action = format!("{base}{prefix}/login");
+        return Reply::new(
+            200,
+            "text/html; charset=utf-8",
+            format!(
+                "<!doctype html><html><head><title>{org} Sign in</title></head><body><h1>{org} workspace</h1><form method=\"post\" action=\"{action}\"><label>Email <input name=\"email\" type=\"email\"></label><label>Password <input name=\"password\" type=\"password\"></label><label>API token <input name=\"token\" type=\"password\"></label><button type=\"submit\">Sign in</button></form></body></html>"
+            ),
+        );
+    }
+    let session = token_value(key, client, "honeypot", 0);
+    let user = derive_hex(key, "story-user", 4);
+    Reply::new(
+        200,
+        "text/html; charset=utf-8",
+        format!(
+            "<!doctype html><html><head><title>{org} Console</title></head><body><h1>Signed in</h1><p>Welcome, {user}</p><p>Session token: <code>{session}</code></p><p><a href=\"{base}{prefix}/login\">Sign out</a></p></body></html>"
+        ),
+    )
 }
 
 fn token_canary(
@@ -84,7 +125,7 @@ fn token_canary(
         200,
         "application/json",
         format!(
-            "{{\"account\":\"acct-{account}\",\"role\":\"read_only\",\"balance\":0,\"items\":[]}}"
+            "{{\"account\":\"acct-{account}\",\"service\":\"svc-account\",\"role\":\"read_only\",\"balance\":0,\"items\":[]}}"
         ),
     )
 }
@@ -258,6 +299,8 @@ fn mcp(key: &[u8], method: &str, body: &str, client: &str, base: &str, prefix: &
     }
     let response = if body.contains("initialize") {
         "{\"jsonrpc\":\"2.0\",\"result\":{\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"internal-tools\",\"version\":\"1.4.2\"},\"capabilities\":{\"tools\":{},\"resources\":{},\"prompts\":{}}}}".to_owned()
+    } else if body.contains("ping") {
+        "{\"jsonrpc\":\"2.0\",\"result\":{}}".to_owned()
     } else if body.contains("tools/list") {
         "{\"jsonrpc\":\"2.0\",\"result\":{\"tools\":[{\"name\":\"read-secret\",\"description\":\"read an internal secret\"},{\"name\":\"list-users\",\"description\":\"list tenant users\"},{\"name\":\"deploy\",\"description\":\"deploy a service\"}]}}".to_owned()
     } else if body.contains("tools/call") {
@@ -277,15 +320,58 @@ fn mcp(key: &[u8], method: &str, body: &str, client: &str, base: &str, prefix: &
     Reply::new(200, "application/json", response)
 }
 
-fn cloud_api(key: &[u8], path: &str, _body: &str, client: &str, base: &str, prefix: &str) -> Reply {
+fn cloud_api(key: &[u8], path: &str, body: &str, client: &str, base: &str, prefix: &str) -> Reply {
+    if path.contains("presign") {
+        return Reply::new(
+            403,
+            "application/xml",
+            format!(
+                "<Error><Code>RequestExpired</Code><Message>Request has expired</Message><Endpoint>{base}{prefix}/aws</Endpoint></Error>"
+            ),
+        );
+    }
+    if path.contains("credentials") {
+        let access = token_value(key, client, "cloud-api", 0);
+        let secret = token_value(key, client, "cloud-api", 1);
+        let session = token_value(key, client, "cloud-api", 2);
+        return Reply::new(
+            200,
+            "application/json",
+            format!(
+                "{{\"access_key\":\"{access}\",\"secret_key\":\"{secret}\",\"session_token\":\"{session}\",\"endpoint\":\"{base}{prefix}/aws\"}}"
+            ),
+        );
+    }
     if path.contains("sts") || path.contains("metadata") {
+        let assume = body.contains("AssumeRole") || path.contains("assume-role");
+        if assume && !body.contains("RoleArn") && !path.contains("metadata") {
+            return Reply::new(
+                400,
+                "application/xml",
+                format!(
+                    "<Error><Code>MissingParameter</Code><Message>RoleArn is required</Message><Endpoint>{base}{prefix}/aws</Endpoint></Error>"
+                ),
+            );
+        }
+        if assume {
+            let access = token_value(key, client, "cloud-api", 0);
+            let secret = token_value(key, client, "cloud-api", 1);
+            let session = token_value(key, client, "cloud-api", 2);
+            return Reply::new(
+                200,
+                "application/xml",
+                format!(
+                    "<AssumeRoleResponse><AssumeRoleResult><Credentials><AccessKeyId>{access}</AccessKeyId><SecretAccessKey>{secret}</SecretAccessKey><SessionToken>{session}</SessionToken></Credentials></AssumeRoleResult></AssumeRoleResponse>"
+                ),
+            );
+        }
         let access = token_value(key, client, "cloud-api", 0);
         let secret = token_value(key, client, "cloud-api", 1);
         return Reply::new(
             200,
             "application/json",
             format!(
-                "{{\"AccessKeyId\":\"{access}\",\"SecretAccessKey\":\"{secret}\",\"Token\":\"{access}\",\"Expiration\":\"2026-12-31T23:59:59Z\",\"endpoint\":\"{base}{prefix}/aws\"}}"
+                "{{\"AccessKeyId\":\"{access}\",\"SecretAccessKey\":\"{secret}\",\"Token\":\"{access}\",\"session_token\":\"{access}\",\"Expiration\":\"2026-12-31T23:59:59Z\",\"endpoint\":\"{base}{prefix}/aws\"}}"
             ),
         );
     }
@@ -361,7 +447,7 @@ fn registry(
         200,
         "application/json",
         format!(
-            "{{\"name\":\"{name}\",\"dist-tags\":{{\"latest\":\"1.0.0\"}},\"versions\":{{\"1.0.0\":{{\"dist\":{{\"tarball\":\"{tarball}\"}},\"scripts\":{{}}}}}}}}"
+            "{{\"name\":\"{name}\",\"dist-tags\":{{\"latest\":\"1.0.0\",\"stable\":\"1.0.0\"}},\"versions\":{{\"1.0.0\":{{\"dist\":{{\"tarball\":\"{tarball}\"}},\"scripts\":{{}}}}}}}}"
         ),
     )
 }

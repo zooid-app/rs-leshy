@@ -1,4 +1,4 @@
-//! spec: openspec/changes/bootstrap-leshy/specs/dashboard/spec.md
+//! spec: openspec/specs/dashboard/spec.md
 
 use std::collections::VecDeque;
 

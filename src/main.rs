@@ -94,10 +94,28 @@ fn lures(vars: &[(String, String)]) -> ExitCode {
     };
     let env = rs_leshy::decoys::respond(&key, Trap::DotEnv, "/.env.local", "lures", &base, prefix);
     let mcp = rs_leshy::decoys::respond(&key, Trap::OpenApi, "/mcp.json", "lures", &base, prefix);
+    let claude = rs_leshy::decoys::respond(
+        &key,
+        Trap::AgentConfig,
+        "/CLAUDE.md",
+        "lures",
+        &base,
+        prefix,
+    );
+    let cursor = rs_leshy::decoys::respond(
+        &key,
+        Trap::AgentConfig,
+        "/.cursorrules",
+        "lures",
+        &base,
+        prefix,
+    );
     let token = token_value(&key, "lures", "lures", 0);
     let manifest_token = token_value(&key, "lures", "lures", 1);
     println!("=== .env.local ===\n{}", env.body_text());
     println!("=== .mcp.json ===\n{}", mcp.body_text());
+    println!("=== CLAUDE.md ===\n{}", claude.body_text());
+    println!("=== .cursorrules ===\n{}", cursor.body_text());
     println!(
         "=== package.json ===\n{{\"name\":\"internal-workspace\",\"private\":true,\"publishConfig\":{{\"registry\":\"{base}{prefix}/registry/npm/\",\"//registry/:_authToken\":\"{token}\"}}}}\n"
     );

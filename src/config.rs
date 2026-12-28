@@ -1,8 +1,11 @@
-//! spec: openspec/changes/bootstrap-leshy/specs/configuration/spec.md
+//! spec: openspec/specs/configuration/spec.md
 
+use std::cmp::Ordering;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
+
+use crate::routes;
 
 const PREFIX: &str = "LESHY_";
 const MIN_KEY_BYTES: usize = 32;
@@ -15,10 +18,22 @@ pub enum Mode {
     Block,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Aggressiveness {
+    #[default]
+    Safe,
+    Balanced,
+    Aggressive,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct SecretKey(String);
 
 impl SecretKey {
+    pub fn new(value: String) -> Self {
+        Self(value)
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         self.0.as_bytes()
     }
@@ -30,52 +45,77 @@ impl fmt::Debug for SecretKey {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Cidr {
     addr: IpAddr,
     prefix: u8,
 }
 
+pub fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
+
 impl Cidr {
     pub fn parse(value: &str) -> Option<Self> {
         let (addr, prefix) = value.split_once('/')?;
-        let addr = addr.parse::<IpAddr>().ok()?;
-        let prefix = prefix.parse::<u8>().ok()?;
-        let bits = match addr {
+        let addr: IpAddr = addr.trim().parse().ok()?;
+        let prefix: u8 = prefix.trim().parse().ok()?;
+        let max = match addr {
             IpAddr::V4(_) => 32,
             IpAddr::V6(_) => 128,
         };
-        (prefix <= bits).then_some(Self { addr, prefix })
+        if prefix > max {
+            return None;
+        }
+        Some(Self { addr, prefix })
     }
 
     pub fn contains(&self, ip: IpAddr) -> bool {
+        let ip = normalize_ip(ip);
         match (self.addr, ip) {
-            (IpAddr::V4(base), IpAddr::V4(ip)) => {
-                prefix_eq(&base.octets(), &ip.octets(), self.prefix)
+            (IpAddr::V4(net), IpAddr::V4(ip)) => {
+                let net = net.octets();
+                let ip = ip.octets();
+                masked_eq(&net, &ip, self.prefix)
             }
-            (IpAddr::V6(base), IpAddr::V6(ip)) => {
-                prefix_eq(&base.octets(), &ip.octets(), self.prefix)
+            (IpAddr::V6(net), IpAddr::V6(ip)) => {
+                let net = net.octets();
+                let ip = ip.octets();
+                masked_eq(&net, &ip, self.prefix)
             }
             _ => false,
         }
     }
 }
 
-fn prefix_eq(base: &[u8], ip: &[u8], bits: u8) -> bool {
-    let mut remaining = bits;
-    for (a, b) in base.iter().zip(ip.iter()) {
-        if remaining == 0 {
-            return true;
-        }
-        if remaining >= 8 {
-            if a != b {
-                return false;
+impl fmt::Debug for Cidr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix)
+    }
+}
+
+const MASKS: [u8; 9] = [0x00, 0x80, 0xc0, 0xe0, 0xf0, 0xf8, 0xfc, 0xfe, 0xff];
+
+fn masked_eq(net: &[u8], ip: &[u8], prefix: u8) -> bool {
+    let full = usize::from(prefix.checked_shr(3).unwrap_or(0));
+    let partial = prefix & 7;
+    for (index, (a, b)) in net.iter().zip(ip.iter()).enumerate() {
+        match index.cmp(&full) {
+            Ordering::Less => {
+                if a != b {
+                    return false;
+                }
             }
-            remaining = remaining.saturating_sub(8);
-        } else {
-            let shift = 8_u32.saturating_sub(u32::from(remaining));
-            let mask = 0xff_u8.checked_shl(shift).unwrap_or(0);
-            return (a & mask) == (b & mask);
+            Ordering::Equal => {
+                let Some(mask) = MASKS.get(usize::from(partial)) else {
+                    return false;
+                };
+                return (a & mask) == (b & mask);
+            }
+            Ordering::Greater => break,
         }
     }
     true
@@ -97,6 +137,7 @@ pub struct Config {
     pub dashboard_retention: Duration,
     pub dashboard_capacity: usize,
     pub mode: Mode,
+    pub aggressiveness: Aggressiveness,
     pub request_timeout: Duration,
     pub header_timeout: Duration,
     pub idle_timeout: Duration,
@@ -117,6 +158,9 @@ pub struct Config {
     pub decoy_hosts: Vec<String>,
     pub public_url: Option<String>,
     pub prefix: String,
+    pub app_paths: Vec<String>,
+    pub openapi_url: Option<String>,
+    pub openapi_refresh: Duration,
     pub protected_writes: Vec<String>,
     pub form_routes: Vec<String>,
     pub sequences: Vec<SequenceRule>,
@@ -157,6 +201,7 @@ impl Config {
             dashboard_retention: Duration::from_hours(168),
             dashboard_capacity: 1000,
             mode: Mode::default(),
+            aggressiveness: Aggressiveness::default(),
             request_timeout: Duration::from_secs(30),
             header_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(60),
@@ -177,6 +222,9 @@ impl Config {
             decoy_hosts: Vec::new(),
             public_url: None,
             prefix: "/_internal".to_owned(),
+            app_paths: Vec::new(),
+            openapi_url: None,
+            openapi_refresh: Duration::from_secs(60),
             protected_writes: Vec::new(),
             form_routes: Vec::new(),
             sequences: Vec::new(),
@@ -198,6 +246,7 @@ impl Config {
             || self.set_security(name, value)?
             || self.set_detection(name, value)?
             || self.set_deception(name, value)?
+            || self.set_routes(name, value)?
             || self.set_actions(name, value)?
         {
             return Ok(());
@@ -239,6 +288,14 @@ impl Config {
                     "decoy" => Mode::Decoy,
                     "block" => Mode::Block,
                     _ => return Err(invalid("report, decoy or block")),
+                };
+            }
+            "LESHY_AGGRESSIVENESS" => {
+                self.aggressiveness = match value {
+                    "safe" => Aggressiveness::Safe,
+                    "balanced" => Aggressiveness::Balanced,
+                    "aggressive" => Aggressiveness::Aggressive,
+                    _ => return Err(invalid("safe, balanced or aggressive")),
                 };
             }
             "LESHY_REQUEST_TIMEOUT_MS" => {
@@ -316,8 +373,8 @@ impl Config {
                     .ok_or_else(|| invalid("a comma separated list of paths"))?;
             }
             "LESHY_ALLOW_TOKEN" => {
-                if value.is_empty() || value.chars().any(char::is_whitespace) {
-                    return Err(invalid("a non-empty token without spaces"));
+                if value.len() < 16 || value.chars().any(char::is_whitespace) {
+                    return Err(invalid("at least 16 characters without spaces"));
                 }
                 self.allow_token = Some(value.to_owned());
             }
@@ -357,12 +414,29 @@ impl Config {
                     Some(public_url(value).ok_or_else(|| invalid("http://host[:port]"))?);
             }
             "LESHY_PREFIX" => {
-                self.prefix = path(value)
-                    .filter(|p| p != "/")
-                    .ok_or_else(|| invalid("a path"))?;
-                if self.prefix.len() > 64 || self.prefix.ends_with('/') {
-                    return Err(invalid("a path without a trailing slash"));
-                }
+                self.prefix = prefix(value).ok_or_else(|| invalid("an absolute path"))?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn set_routes(&mut self, name: &str, value: &str) -> Result<bool, ConfigError> {
+        let invalid = |expected| ConfigError::Invalid {
+            name: name.to_owned(),
+            expected,
+        };
+        match name {
+            "LESHY_APP_PATHS" => {
+                self.app_paths = route_patterns(value)
+                    .ok_or_else(|| invalid("comma separated path patterns"))?;
+            }
+            "LESHY_OPENAPI_URL" => {
+                self.openapi_url =
+                    Some(openapi_url(value).ok_or_else(|| invalid("an absolute http:// URL"))?);
+            }
+            "LESHY_OPENAPI_REFRESH_SECS" => {
+                self.openapi_refresh = seconds(value).ok_or_else(|| invalid("seconds > 0"))?;
             }
             _ => return Ok(false),
         }
@@ -455,7 +529,13 @@ fn sequence(value: &str) -> Option<SequenceRule> {
             let secs = secs.parse::<u64>().ok().filter(|secs| *secs > 0)?;
             (pair, Duration::from_secs(secs))
         }
-        None => (value, Duration::from_secs(60)),
+        None => match value.rsplit_once(':') {
+            Some((pair, secs)) => {
+                let secs = secs.parse::<u64>().ok().filter(|secs| *secs > 0)?;
+                (pair, Duration::from_secs(secs))
+            }
+            None => (value, Duration::from_secs(60)),
+        },
     };
     let (first, second) = pair.split_once('>')?;
     Some(SequenceRule {
@@ -463,6 +543,59 @@ fn sequence(value: &str) -> Option<SequenceRule> {
         second: path(second)?,
         window,
     })
+}
+
+fn seconds(value: &str) -> Option<Duration> {
+    positive(value)
+        .and_then(|secs| u64::try_from(secs).ok())
+        .map(Duration::from_secs)
+}
+
+fn prefix(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if !trimmed.starts_with('/') || trimmed.len() > 128 {
+        return None;
+    }
+    let trimmed = trimmed.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let valid = trimmed
+        .chars()
+        .all(|c| !c.is_control() && !c.is_whitespace() && !matches!(c, '?' | '#' | '"'));
+    valid.then(|| trimmed.to_owned())
+}
+
+fn route_patterns(value: &str) -> Option<Vec<String>> {
+    let list: Vec<String> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if list.len() > routes::MAX_PATTERNS {
+        return None;
+    }
+    list.iter()
+        .all(|pattern| routes::parse_pattern(pattern).is_some())
+        .then_some(list)
+}
+
+fn openapi_url(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.contains(['@', '?', '#'])
+    {
+        return None;
+    }
+    let uri: http::Uri = trimmed.parse().ok()?;
+    (uri.scheme_str() == Some("http")
+        && uri.authority().is_some()
+        && uri.host().is_some()
+        && uri.path().starts_with('/'))
+    .then(|| trimmed.to_owned())
 }
 
 fn upstream(value: &str) -> Option<String> {
@@ -520,7 +653,7 @@ mod tests {
     use std::net::IpAddr;
     use std::time::Duration;
 
-    use super::{Cidr, Config, ConfigError, Mode, is_private_or_loopback};
+    use super::{Aggressiveness, Cidr, Config, ConfigError, Mode, is_private_or_loopback};
 
     fn load(extra: &[(&str, &str)]) -> Result<Config, ConfigError> {
         let base = [("LESHY_UPSTREAM", "http://app:3000")];
@@ -536,30 +669,93 @@ mod tests {
         let config = load(&[]).unwrap();
         assert_eq!(config.upstream, "app:3000");
         assert_eq!(config.mode, Mode::Decoy);
+        assert_eq!(config.aggressiveness, Aggressiveness::Safe);
         assert_eq!(config.request_timeout, Duration::from_secs(30));
         assert_eq!(config.dashboard_retention, Duration::from_hours(168));
         assert_eq!(config.dashboard_capacity, 1000);
         assert_eq!(config.prefix, "/_internal");
+        assert_eq!(config.openapi_refresh, Duration::from_secs(60));
         assert_eq!(config.tarpit, Some(Duration::from_millis(2000)));
     }
 
     #[test]
-    fn behaviour_switches_are_gone() {
-        for name in [
-            "LESHY_DISABLED_TRAPS",
-            "LESHY_DECOY_WHEN",
-            "LESHY_BREADCRUMBS",
-            "LESHY_INJECT_LINKS",
-            "LESHY_DISRUPTION",
-            "LESHY_ISOLATE",
-            "LESHY_SHADOW_WRITES",
+    fn route_ownership_settings_parse() {
+        let config = load(&[
+            ("LESHY_APP_PATHS", "/api/users/{id}, /static/*"),
+            ("LESHY_OPENAPI_URL", "http://127.0.0.1:9001/openapi.json"),
+            ("LESHY_OPENAPI_REFRESH_SECS", "30"),
+        ])
+        .unwrap();
+        assert_eq!(config.app_paths, vec!["/api/users/{id}", "/static/*"]);
+        assert_eq!(
+            config.openapi_url.as_deref(),
+            Some("http://127.0.0.1:9001/openapi.json")
+        );
+        assert_eq!(config.openapi_refresh, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn aggressiveness_parses_all_levels_and_rejects_unknown() {
+        assert_eq!(
+            load(&[("LESHY_AGGRESSIVENESS", "balanced")])
+                .unwrap()
+                .aggressiveness,
+            Aggressiveness::Balanced
+        );
+        assert_eq!(
+            load(&[("LESHY_AGGRESSIVENESS", "aggressive")])
+                .unwrap()
+                .aggressiveness,
+            Aggressiveness::Aggressive
+        );
+        assert_eq!(
+            load(&[("LESHY_AGGRESSIVENESS", "safe")])
+                .unwrap()
+                .aggressiveness,
+            Aggressiveness::Safe
+        );
+        assert!(matches!(
+            load(&[("LESHY_AGGRESSIVENESS", "loud")]),
+            Err(ConfigError::Invalid { name, .. }) if name == "LESHY_AGGRESSIVENESS"
+        ));
+    }
+
+    #[test]
+    fn invalid_route_and_prefix_values_are_rejected() {
+        for (name, value) in [
+            ("LESHY_APP_PATHS", "relative"),
+            ("LESHY_APP_PATHS", "/api/{id"),
+            ("LESHY_OPENAPI_URL", "https://docs.internal/openapi.json"),
+            (
+                "LESHY_OPENAPI_URL",
+                "http://user@docs.internal/openapi.json",
+            ),
+            (
+                "LESHY_OPENAPI_URL",
+                "http://docs.internal/openapi.json?token=1",
+            ),
+            ("LESHY_OPENAPI_REFRESH_SECS", "0"),
+            ("LESHY_PREFIX", "/"),
+            ("LESHY_ALLOW_TOKEN", "short"),
         ] {
-            assert_eq!(
-                load(&[(name, "true")]),
-                Err(ConfigError::Unknown(name.to_owned())),
-                "{name}"
+            assert!(
+                matches!(load(&[(name, value)]), Err(ConfigError::Invalid { .. })),
+                "{name}={value}"
             );
         }
+    }
+
+    #[test]
+    fn cidr_contains_mapped_v4_and_parses_strictly() {
+        let v4 = Cidr::parse("10.0.0.0/8").unwrap();
+        assert!(v4.contains("::ffff:10.0.0.1".parse().unwrap()));
+        assert!(Cidr::parse("10.0.0.0/33").is_none());
+    }
+
+    #[test]
+    fn request_timeout_is_configurable() {
+        let config = load(&[("LESHY_REQUEST_TIMEOUT_MS", "1500")]).unwrap();
+        assert_eq!(config.request_timeout, Duration::from_millis(1500));
     }
 
     #[test]
@@ -614,12 +810,31 @@ mod tests {
     }
 
     #[test]
+    fn behaviour_switches_are_gone() {
+        for name in [
+            "LESHY_DISABLED_TRAPS",
+            "LESHY_DECOY_WHEN",
+            "LESHY_BREADCRUMBS",
+            "LESHY_INJECT_LINKS",
+            "LESHY_DISRUPTION",
+            "LESHY_ISOLATE",
+            "LESHY_SHADOW_WRITES",
+        ] {
+            assert_eq!(
+                load(&[(name, "true")]),
+                Err(ConfigError::Unknown(name.to_owned())),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn sequences_and_lists_parse() {
         let config = load(&[
             ("LESHY_SEQUENCES", "/email>/payout@30,/a>/b"),
             ("LESHY_ALLOW_CIDRS", "10.0.0.0/8,192.168.1.0/24"),
             ("LESHY_DECOY_HOSTS", "staging.internal,admin.internal"),
-            ("LESHY_TARPIT_MS", "0"),
+            ("LESHY_TARPIT_MS", "500"),
         ])
         .unwrap();
         assert_eq!(config.sequences.len(), 2);
@@ -627,7 +842,7 @@ mod tests {
         assert_eq!(config.sequences[1].window, Duration::from_secs(60));
         assert_eq!(config.allow_cidrs.len(), 2);
         assert_eq!(config.decoy_hosts.len(), 2);
-        assert!(config.tarpit.is_none());
+        assert_eq!(config.tarpit, Some(Duration::from_millis(500)));
     }
 
     #[test]

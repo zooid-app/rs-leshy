@@ -19,6 +19,7 @@ http = { version = "1.6.0", default-features = false }
 http-body-util = { version = "0.1.5", default-features = false }
 hyper = { version = "1.13.1", default-features = false, features = ["server", "client", "http1"] }
 hyper-util = { version = "0.1.22", default-features = false, features = ["tokio", "server", "client", "client-legacy", "http1"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
 sha2 = { version = "0.11.3", default-features = false }
 tokio = { version = "1.55.1", default-features = false, features = ["rt-multi-thread", "net", "time", "signal", "io-util", "sync", "macros"] }
 
